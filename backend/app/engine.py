@@ -12,6 +12,7 @@ from typing import Any
 
 from .arbitration import arbitrate_signal
 from .black_swan import run_black_swan_sync, step_black_swan_generator
+from .bot_rules import evaluate_bot_signal
 from .collision import compute_collision_report, compute_effective_caps
 from .database import DatabaseStore
 from .funding import compute_funding_clock_state
@@ -24,9 +25,11 @@ from .models import (
     BotConfigUpdate,
     BotState,
     BotStatus,
+    BotStrategyRules,
     ConductorSnapshot,
     DecisionOutcome,
     DelayedSignalEntry,
+    DemoState,
     Direction,
     FundingConfigUpdate,
     Guardrail,
@@ -40,9 +43,11 @@ from .models import (
     RedTeamResult,
     RiskPolicy,
     RiskPolicyUpdate,
+    SignalAction,
     SignalProbeRequest,
 )
 from .portfolio_math import (
+    apply_active_guardrail_derisking,
     apply_fill_to_bot,
     compute_account_state,
     reprice_positions,
@@ -55,12 +60,22 @@ from .red_team import (
 )
 
 
+SIM_EPOCH_UNIX = 1767225600.0  # 2026-01-01T00:00:00Z deterministic simulation epoch
+
+
 def _iso_now(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
+def _fmt_sim_hms(elapsed_sec: int) -> str:
+    hrs = elapsed_sec // 3600
+    mins = (elapsed_sec % 3600) // 60
+    secs = elapsed_sec % 60
+    return f"T+{hrs:02d}:{mins:02d}:{secs:02d}"
+
+
 class SimulationEngine:
-    """Central event-driven simulation engine for CONDUCTOR."""
+    """Central event-driven simulation engine for NEMESIS."""
 
     def __init__(self, db_path: str | Path) -> None:
         self._lock = threading.RLock()
@@ -72,8 +87,13 @@ class SimulationEngine:
         self.peak_equity_usd: float = 250000.0
         self.max_drawdown_pct: float = 0.0
         self.tick_count: int = 0
+        self.sim_elapsed_sec: int = 0
         self.sim_running: bool = True
         self.sim_speed: float = 1.0
+        self.market_data_mode: str = "SIMULATED"
+        self.feed_status: str = "SIMULATED_WALK"
+        self.feed_last_updated: float | None = None
+        self.feed_exchange_source: str = "SIMULATED_LOCAL"
 
         self.assets: dict[str, AssetState] = {}
         self.bots: list[BotState] = []
@@ -111,6 +131,7 @@ class SimulationEngine:
             top_candidates=[],
             latest_candidates=[],
         )
+        self.demo: DemoState = DemoState()
 
         self._last_collision_warn_keys: set[str] = set()
 
@@ -120,7 +141,7 @@ class SimulationEngine:
             self._log(
                 category="SYSTEM_INIT",
                 severity="INFO",
-                source="CONDUCTOR_ENGINE",
+                source="NEMESIS_ENGINE",
                 asset="PORTFOLIO",
                 summary="Simulation engine initialized with 4 strategy bots and $250,000 capital",
                 reason="Simulated environment initialized. No live exchange connection or real orders.",
@@ -128,16 +149,29 @@ class SimulationEngine:
             )
             self._persist_state()
 
+    def _sim_now(self) -> float:
+        return SIM_EPOCH_UNIX + float(self.sim_elapsed_sec)
+
+    def _sim_clock_iso(self) -> str:
+        return datetime.fromtimestamp(self._sim_now(), tz=timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+
     def _init_defaults(self, log_reset: bool = False) -> None:
-        now = time.time()
         self._rng = random.Random(2026)
         self.initial_capital_usd = 250000.0
         self.cash_balance_usd = 250000.0
         self.peak_equity_usd = 250000.0
         self.max_drawdown_pct = 0.0
         self.tick_count = 0
+        self.sim_elapsed_sec = 0
         self.sim_running = True
         self.sim_speed = 1.0
+        self.market_data_mode = "SIMULATED"
+        self.feed_status = "SIMULATED_WALK"
+        self.feed_last_updated = None
+        self.feed_exchange_source = "SIMULATED_LOCAL"
+        now = self._sim_now()
 
         self.assets = {
             "BTC-PERP": AssetState(
@@ -183,10 +217,19 @@ class SimulationEngine:
                 entry_price=93800.0,
                 risk_limit_usd=120000.0,
                 status=BotStatus.ACTIVE,
-                signal_frequency_sec=8,
+                signal_frequency_sec=6,
                 default_order_size_usd=25000.0,
                 expected_edge_bps=22.0,
+                rules=BotStrategyRules(
+                    lookback_ticks=4,
+                    entry_threshold_pct=0.07,
+                    carry_funding_threshold_bps=0.8,
+                    take_profit_pct=1.60,
+                    stop_loss_pct=1.20,
+                    exit_on_reversal=True,
+                ),
                 last_signal_ts=now - 3.0,
+                last_signal_sim_sec=-3,
             ),
             BotState(
                 bot_id="btc_dip_buyer",
@@ -199,10 +242,19 @@ class SimulationEngine:
                 entry_price=94100.0,
                 risk_limit_usd=100000.0,
                 status=BotStatus.ACTIVE,
-                signal_frequency_sec=10,
+                signal_frequency_sec=8,
                 default_order_size_usd=22000.0,
                 expected_edge_bps=20.0,
+                rules=BotStrategyRules(
+                    lookback_ticks=5,
+                    entry_threshold_pct=0.08,
+                    carry_funding_threshold_bps=0.8,
+                    take_profit_pct=1.35,
+                    stop_loss_pct=1.25,
+                    exit_on_reversal=True,
+                ),
                 last_signal_ts=now - 5.0,
+                last_signal_sim_sec=-4,
             ),
             BotState(
                 bot_id="eth_volatility_strategy",
@@ -215,10 +267,19 @@ class SimulationEngine:
                 entry_price=3290.0,
                 risk_limit_usd=90000.0,
                 status=BotStatus.ACTIVE,
-                signal_frequency_sec=12,
+                signal_frequency_sec=10,
                 default_order_size_usd=18000.0,
                 expected_edge_bps=24.0,
+                rules=BotStrategyRules(
+                    lookback_ticks=4,
+                    entry_threshold_pct=0.07,
+                    carry_funding_threshold_bps=0.8,
+                    take_profit_pct=1.50,
+                    stop_loss_pct=1.25,
+                    exit_on_reversal=True,
+                ),
                 last_signal_ts=now - 6.0,
+                last_signal_sim_sec=-5,
             ),
             BotState(
                 bot_id="btc_carry_strategy",
@@ -231,10 +292,19 @@ class SimulationEngine:
                 entry_price=94600.0,
                 risk_limit_usd=80000.0,
                 status=BotStatus.ACTIVE,
-                signal_frequency_sec=15,
+                signal_frequency_sec=12,
                 default_order_size_usd=15000.0,
                 expected_edge_bps=18.0,
+                rules=BotStrategyRules(
+                    lookback_ticks=4,
+                    entry_threshold_pct=0.10,
+                    carry_funding_threshold_bps=0.80,
+                    take_profit_pct=1.20,
+                    stop_loss_pct=1.00,
+                    exit_on_reversal=True,
+                ),
                 last_signal_ts=now - 7.0,
+                last_signal_sim_sec=-6,
             ),
         ]
 
@@ -276,6 +346,7 @@ class SimulationEngine:
         self.delayed_queue = []
         self.recent_decisions = []
         self.guardrails = []
+        self.demo = DemoState()
 
         self.black_swan_result = BlackSwanResult(
             run_id="bs_idle",
@@ -336,6 +407,7 @@ class SimulationEngine:
             self.peak_equity_usd = float(blob["peak_equity_usd"])
             self.max_drawdown_pct = float(blob["max_drawdown_pct"])
             self.tick_count = int(blob["tick_count"])
+            self.sim_elapsed_sec = int(blob.get("sim_elapsed_sec", self.tick_count))
             self.sim_running = bool(blob.get("sim_running", True))
             self.sim_speed = float(blob.get("sim_speed", 1.0))
             self.assets = {
@@ -367,6 +439,11 @@ class SimulationEngine:
                 self.black_swan_result = BlackSwanResult.model_validate(blob["black_swan_result"])
             if blob.get("red_team_result"):
                 self.red_team_result = RedTeamResult.model_validate(blob["red_team_result"])
+            self.demo = DemoState.model_validate(blob["demo"]) if blob.get("demo") else DemoState()
+            self.market_data_mode = str(blob.get("market_data_mode", "SIMULATED"))
+            self.feed_status = str(blob.get("feed_status", "SIMULATED_WALK"))
+            self.feed_last_updated = blob.get("feed_last_updated")
+            self.feed_exchange_source = str(blob.get("feed_exchange_source", "SIMULATED_LOCAL"))
 
             self.recent_decisions = self.db.load_recent_decisions(limit=80)
             self.guardrails = self.db.load_guardrails()
@@ -382,6 +459,7 @@ class SimulationEngine:
             "peak_equity_usd": self.peak_equity_usd,
             "max_drawdown_pct": self.max_drawdown_pct,
             "tick_count": self.tick_count,
+            "sim_elapsed_sec": self.sim_elapsed_sec,
             "sim_running": self.sim_running,
             "sim_speed": self.sim_speed,
             "assets": {k: v.model_dump() for k, v in self.assets.items()},
@@ -400,6 +478,11 @@ class SimulationEngine:
             "total_slippage_cost_usd": self.total_slippage_cost_usd,
             "black_swan_result": self.black_swan_result.model_dump(),
             "red_team_result": self.red_team_result.model_dump(),
+            "demo": self.demo.model_dump(),
+            "market_data_mode": self.market_data_mode,
+            "feed_status": self.feed_status,
+            "feed_last_updated": self.feed_last_updated,
+            "feed_exchange_source": self.feed_exchange_source,
         }
         self.db.save_state_blob("core_state", payload, now)
 
@@ -414,7 +497,10 @@ class SimulationEngine:
         metadata: dict[str, Any] | None = None,
         ts: float | None = None,
     ) -> AuditLogEntry:
-        t = ts or time.time()
+        t = ts if ts is not None else self._sim_now()
+        meta = dict(metadata) if metadata else {}
+        meta.setdefault("sim_tick", self.tick_count)
+        meta.setdefault("sim_clock", _fmt_sim_hms(self.sim_elapsed_sec))
         return self.db.insert_audit_log(
             timestamp=t,
             iso_time=_iso_now(t),
@@ -424,7 +510,7 @@ class SimulationEngine:
             asset=asset,
             summary=summary,
             reason=reason,
-            metadata=metadata,
+            metadata=meta,
         )
 
     def _current_account(self) -> Any:
@@ -491,11 +577,23 @@ class SimulationEngine:
                 total_slippage_cost_usd=self.total_slippage_cost_usd,
             )
             logs = self.db.query_audit_logs(limit=150)
+            data_mode_label = (
+                "LIVE DELTA EXCHANGE FEED (READ-ONLY) · PAPER EXECUTION — NO REAL ORDERS"
+                if self.market_data_mode == "LIVE_DELTA"
+                else "SIMULATED ENGINE — NOT LIVE EXCHANGE DATA"
+            )
             return ConductorSnapshot(
+                data_mode=data_mode_label,
+                market_data_mode="LIVE_DELTA" if self.market_data_mode == "LIVE_DELTA" else "SIMULATED",
+                feed_status=self.feed_status,
+                feed_last_updated=self.feed_last_updated,
+                feed_exchange_source=self.feed_exchange_source,
                 tick_count=self.tick_count,
+                sim_elapsed_sec=self.sim_elapsed_sec,
+                sim_clock_iso=self._sim_clock_iso(),
                 sim_running=self.sim_running,
                 sim_speed=self.sim_speed,
-                timestamp=time.time(),
+                timestamp=self._sim_now(),
                 account=acc,
                 assets=[self.assets["BTC-PERP"], self.assets["ETH-PERP"]],
                 market_history=list(self.market_history[-120:]),
@@ -510,6 +608,7 @@ class SimulationEngine:
                 red_team=copy.deepcopy(self.red_team_result),
                 guardrails=copy.deepcopy(self.guardrails),
                 audit_logs=logs,
+                demo=copy.deepcopy(self.demo),
             )
 
     def _execute_decision(
@@ -527,44 +626,71 @@ class SimulationEngine:
                 severity="INFO",
                 source=sig.bot_name,
                 asset=sig.asset,
-                summary=f"{sig.bot_name} signal: {sig.direction.value} ${sig.requested_notional_usd:,.0f} {sig.asset}",
+                summary=(
+                    f"{sig.bot_name} [{sig.action.value}] signal: "
+                    + (
+                        f"HOLD ({sig.asset})"
+                        if sig.action == SignalAction.HOLD
+                        else f"{sig.direction.value} ${sig.requested_notional_usd:,.0f} {sig.asset}"
+                    )
+                ),
                 reason=(
                     f"Source={sig.source}, Ref=${sig.reference_price:,.2f}, "
                     f"Edge={sig.expected_edge_bps:.1f} bps"
+                    + (f" · Rule: {sig.rule_reason}" if sig.rule_reason else "")
                 ),
-                metadata={"signal_id": sig.signal_id},
+                metadata={"signal_id": sig.signal_id, "action": sig.action.value},
                 ts=now,
             )
 
-        if decision.outcome == DecisionOutcome.ALLOW:
+        if sig.action == SignalAction.HOLD:
+            bot.signals_hold += 1
+            cat = "ARBITRATION_HOLD"
+            sev = "INFO"
+            log_summary = f"HOLD: {sig.bot_name} ({sig.asset}) — $0 execution"
+        elif decision.outcome == DecisionOutcome.ALLOW:
             bot.signals_allowed += 1
             cat = "ARBITRATION_ALLOW"
             sev = "INFO"
+            log_summary = (
+                f"ALLOW [{sig.action.value}]: {sig.bot_name} {sig.direction.value} "
+                f"${decision.approved_notional_usd:,.0f}/${sig.requested_notional_usd:,.0f}"
+            )
         elif decision.outcome == DecisionOutcome.REDUCE:
             bot.signals_reduced += 1
             cat = "ARBITRATION_REDUCE"
             sev = "WARN"
+            log_summary = (
+                f"REDUCE [{sig.action.value}]: {sig.bot_name} {sig.direction.value} "
+                f"${decision.approved_notional_usd:,.0f}/${sig.requested_notional_usd:,.0f}"
+            )
         elif decision.outcome == DecisionOutcome.DELAY:
             bot.signals_delayed += 1
             cat = "ARBITRATION_DELAY"
             sev = "WARN"
+            log_summary = (
+                f"DELAY [{sig.action.value}]: {sig.bot_name} {sig.direction.value} "
+                f"${sig.requested_notional_usd:,.0f}"
+            )
         else:
             bot.signals_blocked += 1
             cat = "ARBITRATION_BLOCK"
             sev = "CRITICAL"
+            log_summary = (
+                f"BLOCK [{sig.action.value}]: {sig.bot_name} {sig.direction.value} "
+                f"$0/${sig.requested_notional_usd:,.0f}"
+            )
 
         self._log(
             category=cat,
             severity=sev,
             source=sig.bot_name,
             asset=sig.asset,
-            summary=(
-                f"{decision.outcome.value}: {sig.bot_name} {sig.direction.value} "
-                f"${decision.approved_notional_usd:,.0f}/${sig.requested_notional_usd:,.0f}"
-            ),
+            summary=log_summary,
             reason=decision.reason,
             metadata={
                 "decision_id": decision.decision_id,
+                "action": sig.action.value,
                 "approved_notional_usd": decision.approved_notional_usd,
                 "total_cost_bps": decision.total_cost_bps,
                 "re_evaluated": re_eval,
@@ -572,7 +698,11 @@ class SimulationEngine:
             ts=now,
         )
 
-        if decision.outcome in (DecisionOutcome.ALLOW, DecisionOutcome.REDUCE) and decision.fill_price:
+        if (
+            sig.action != SignalAction.HOLD
+            and decision.outcome in (DecisionOutcome.ALLOW, DecisionOutcome.REDUCE)
+            and decision.fill_price
+        ):
             mark = self.assets[sig.asset].mark_price
             self.cash_balance_usd, realized_delta, slip_usd = apply_fill_to_bot(
                 bot=bot,
@@ -583,27 +713,53 @@ class SimulationEngine:
                 fee_usd=decision.estimated_fee_usd,
                 slippage_bps=decision.estimated_slippage_bps,
                 cash_balance_usd=self.cash_balance_usd,
+                is_full_exit=(
+                    sig.action == SignalAction.EXIT
+                    and decision.outcome == DecisionOutcome.ALLOW
+                ),
             )
             self.total_fees_paid_usd += decision.estimated_fee_usd
             self.total_slippage_cost_usd += slip_usd
+            post_acc = self._current_account()
+            post_coll = compute_collision_report(
+                self.bots,
+                self.manual_positions,
+                self.assets,
+                self.policy,
+                post_acc,
+                self.guardrails,
+            )
+            pos_label = (
+                "FLAT ($0)"
+                if bot.position_size_usd < 1.0
+                else f"${bot.position_size_usd:,.0f} {bot.direction.value} @ avg ${bot.entry_price:,.2f}"
+            )
             self._log(
                 category="SIMULATED_FILL",
                 severity="INFO",
                 source=sig.bot_name,
                 asset=sig.asset,
                 summary=(
-                    f"Simulated fill ${decision.approved_notional_usd:,.0f} @ ${decision.fill_price:,.2f} "
-                    f"(fee ${decision.estimated_fee_usd:.2f})"
+                    f"Fill [{sig.action.value}] ${decision.approved_notional_usd:,.0f} @ ${decision.fill_price:,.2f} "
+                    f"→ {pos_label}"
                 ),
                 reason=(
-                    f"Slippage {decision.estimated_slippage_bps:.1f} bps (${slip_usd:.2f}); "
-                    f"Realized P&L ${realized_delta:+,.2f}; New bot position ${bot.position_size_usd:,.0f} {bot.direction.value}"
+                    f"Fee ${decision.estimated_fee_usd:.2f}, Slip {decision.estimated_slippage_bps:.1f} bps (${slip_usd:.2f}) | "
+                    f"Fill rPnL ${realized_delta:+,.2f} (Bot rPnL ${bot.realized_pnl_usd:+,.2f}, uPnL ${bot.unrealized_pnl_usd:+,.2f}) | "
+                    f"Free Margin ${post_acc.available_margin_usd:,.0f}, Gross Exp ${post_coll.total_gross_exposure_usd:,.0f}, "
+                    f"Corr Risk {post_coll.correlated_cap_utilization_pct:.1f}%"
                 ),
                 metadata={
+                    "action": sig.action.value,
                     "fill_price": decision.fill_price,
+                    "avg_entry_price": bot.entry_price,
                     "fee_usd": decision.estimated_fee_usd,
                     "slippage_usd": slip_usd,
                     "realized_pnl_usd": realized_delta,
+                    "unrealized_pnl_usd": bot.unrealized_pnl_usd,
+                    "available_margin_usd": post_acc.available_margin_usd,
+                    "gross_exposure_usd": post_coll.total_gross_exposure_usd,
+                    "correlated_utilization_pct": post_coll.correlated_cap_utilization_pct,
                 },
                 ts=now,
             )
@@ -628,7 +784,7 @@ class SimulationEngine:
 
     def submit_signal(self, signal: IncomingSignal) -> ArbitrationDecision:
         with self._lock:
-            now = time.time()
+            now = self._sim_now()
             acc = self._current_account()
             decision = arbitrate_signal(
                 signal=signal,
@@ -650,16 +806,21 @@ class SimulationEngine:
             bot = next((b for b in self.bots if b.bot_id == req.bot_id), None)
             if bot is None:
                 raise ValueError(f"Unknown bot_id: {req.bot_id}")
-            now = time.time()
+            now = self._sim_now()
             mark = self.assets[bot.asset].mark_price
             ref_px = round(mark * (1.0 + req.price_offset_pct / 100.0), 2)
+            action = req.action or (
+                SignalAction.BUY if req.direction == Direction.LONG else SignalAction.SELL
+            )
+            req_usd = 0.0 if action == SignalAction.HOLD else req.requested_notional_usd
             signal = IncomingSignal(
                 signal_id=f"probe_{uuid.uuid4().hex[:8]}",
                 bot_id=bot.bot_id,
                 bot_name=bot.name,
                 asset=bot.asset,
+                action=action,
                 direction=req.direction,
-                requested_notional_usd=req.requested_notional_usd,
+                requested_notional_usd=req_usd,
                 reference_price=ref_px,
                 created_at=now - req.signal_age_sec,
                 expires_at=now + req.ttl_sec,
@@ -668,6 +829,7 @@ class SimulationEngine:
                     if req.expected_edge_bps is not None
                     else bot.expected_edge_bps
                 ),
+                rule_reason=f"Operator probe [{action.value}]",
                 source="MANUAL_PROBE",
             )
             return self.submit_signal(signal)
@@ -677,99 +839,104 @@ class SimulationEngine:
             bot = next((b for b in self.bots if b.bot_id == bot_id), None)
             if bot is None:
                 raise ValueError(f"Unknown bot_id: {bot_id}")
-            now = time.time()
+            now = self._sim_now()
             bot.last_signal_ts = now
-            mark = self.assets[bot.asset].mark_price
-            sig_dir = self._choose_bot_signal_direction(bot)
+            bot.last_signal_sim_sec = self.sim_elapsed_sec
+            asset = self.assets[bot.asset]
+            action, sig_dir, req_usd, rule_reason = evaluate_bot_signal(
+                bot, asset, self.market_history
+            )
+            bot.last_signal_action = action
+            bot.last_signal_reason = rule_reason
             signal = IncomingSignal(
                 signal_id=f"sig_{uuid.uuid4().hex[:8]}",
                 bot_id=bot.bot_id,
                 bot_name=bot.name,
                 asset=bot.asset,
+                action=action,
                 direction=sig_dir,
-                requested_notional_usd=bot.default_order_size_usd,
-                reference_price=round(mark, 2),
-                created_at=now - 0.3,
+                requested_notional_usd=req_usd,
+                reference_price=round(asset.mark_price, 2),
+                created_at=now,
                 expires_at=now + 18.0,
                 expected_edge_bps=bot.expected_edge_bps,
+                rule_reason=rule_reason,
                 source="AUTO",
             )
             return self.submit_signal(signal)
 
-    def _choose_bot_signal_direction(self, bot: BotState) -> Direction:
-        asset = self.assets[bot.asset]
-        util = bot.position_size_usd / max(bot.risk_limit_usd, 1.0)
-        if bot.bot_id == "btc_carry_strategy":
-            if util >= 0.72:
-                return Direction.LONG if bot.direction == Direction.SHORT else Direction.SHORT
-            return Direction.SHORT if asset.funding_rate_8h_bps >= 0 else Direction.LONG
-        if bot.bot_id == "btc_dip_buyer":
-            # Take partial profit when heavily allocated; buy dips otherwise
-            if util >= 0.78 and self._rng.random() < 0.65:
-                return Direction.SHORT
-            return Direction.LONG
-        if bot.bot_id == "btc_trend_follower":
-            if util >= 0.78 and self._rng.random() < 0.6:
-                return Direction.SHORT
-            if len(self.market_history) >= 3:
-                prev = self.market_history[-3].btc_price
-                return Direction.LONG if asset.mark_price >= prev * 0.9985 else Direction.SHORT
-            return bot.direction
-        # ETH Volatility Strategy: rebalances if heavily loaded
-        if util >= 0.78 and self._rng.random() < 0.6:
-            return Direction.SHORT if bot.direction == Direction.LONG else Direction.LONG
-        return bot.direction
-
     def step_tick(self, force: bool = False) -> ConductorSnapshot:
-        """Advance central simulation by 1 tick (market walk, funding clock, delayed signals, bot signals)."""
+        """Advance central simulation clock by 1 tick (market walk, funding clock, delayed signals, rule-driven bots)."""
         with self._lock:
             if not self.sim_running and not force:
                 return self.get_snapshot()
 
-            now = time.time()
             self.tick_count += 1
+            self.sim_elapsed_sec += 1
+            now = self._sim_now()
 
-            # Correlated BTC & ETH micro-return step
             btc = self.assets["BTC-PERP"]
             eth = self.assets["ETH-PERP"]
-            corr = self.policy.btc_eth_correlation
-            z1 = self._rng.gauss(0.0, 1.0)
-            z2 = self._rng.gauss(0.0, 1.0)
-            eps_btc = z1
-            eps_eth = corr * z1 + math.sqrt(max(0.0, 1.0 - corr * corr)) * z2
 
-            dt_scale = math.sqrt(1.0 / (365.0 * 24.0 * 60.0)) * 1.4
-            btc_mean_rev = (94500.0 - btc.mark_price) / 94500.0 * 0.015
-            eth_mean_rev = (3320.0 - eth.mark_price) / 3320.0 * 0.015
+            # Advance synthetic random walk ONLY in SIMULATED mode; LIVE_DELTA uses live exchange quotes
+            if self.market_data_mode != "LIVE_DELTA":
+                corr = self.policy.btc_eth_correlation
+                z1 = self._rng.gauss(0.0, 1.0)
+                z2 = self._rng.gauss(0.0, 1.0)
+                eps_btc = z1
+                eps_eth = corr * z1 + math.sqrt(max(0.0, 1.0 - corr * corr)) * z2
 
-            btc_ret = btc_mean_rev + eps_btc * (btc.volatility_ann_pct / 100.0) * dt_scale
-            eth_ret = eth_mean_rev + eps_eth * (eth.volatility_ann_pct / 100.0) * dt_scale
+                dt_scale = math.sqrt(1.0 / (365.0 * 24.0 * 60.0)) * 2.2
+                btc_mean_rev = (94500.0 - btc.mark_price) / 94500.0 * 0.015
+                eth_mean_rev = (3320.0 - eth.mark_price) / 3320.0 * 0.015
 
-            btc.mark_price = round(max(5000.0, btc.mark_price * (1.0 + btc_ret)), 2)
-            btc.index_price = round(btc.mark_price * (1.0 - btc.funding_rate_8h_bps / 100000.0), 2)
-            btc.bid_price = round(btc.mark_price * (1.0 - btc.base_slippage_bps / 10000.0), 2)
-            btc.ask_price = round(btc.mark_price * (1.0 + btc.base_slippage_bps / 10000.0), 2)
-            btc.change_pct = round(
-                ((btc.mark_price - btc.session_open_price) / btc.session_open_price) * 100.0, 2
-            )
+                btc_ret = btc_mean_rev + eps_btc * (btc.volatility_ann_pct / 100.0) * dt_scale
+                eth_ret = eth_mean_rev + eps_eth * (eth.volatility_ann_pct / 100.0) * dt_scale
 
-            eth.mark_price = round(max(200.0, eth.mark_price * (1.0 + eth_ret)), 2)
-            eth.index_price = round(eth.mark_price * (1.0 - eth.funding_rate_8h_bps / 100000.0), 2)
-            eth.bid_price = round(eth.mark_price * (1.0 - eth.base_slippage_bps / 10000.0), 2)
-            eth.ask_price = round(eth.mark_price * (1.0 + eth.base_slippage_bps / 10000.0), 2)
-            eth.change_pct = round(
-                ((eth.mark_price - eth.session_open_price) / eth.session_open_price) * 100.0, 2
-            )
+                btc.mark_price = round(max(5000.0, btc.mark_price * (1.0 + btc_ret)), 2)
+                btc.index_price = round(btc.mark_price * (1.0 - btc.funding_rate_8h_bps / 100000.0), 2)
+                btc.bid_price = round(btc.mark_price * (1.0 - btc.base_slippage_bps / 10000.0), 2)
+                btc.ask_price = round(btc.mark_price * (1.0 + btc.base_slippage_bps / 10000.0), 2)
+                btc.change_pct = round(
+                    ((btc.mark_price - btc.session_open_price) / btc.session_open_price) * 100.0, 2
+                )
 
-            # Gentle simulated vol/funding drift
-            btc.volatility_ann_pct = round(
-                max(25.0, min(180.0, btc.volatility_ann_pct + self._rng.gauss(0.0, 0.35))), 2
-            )
-            eth.volatility_ann_pct = round(
-                max(30.0, min(220.0, eth.volatility_ann_pct + self._rng.gauss(0.0, 0.45))), 2
-            )
+                eth.mark_price = round(max(200.0, eth.mark_price * (1.0 + eth_ret)), 2)
+                eth.index_price = round(eth.mark_price * (1.0 - eth.funding_rate_8h_bps / 100000.0), 2)
+                eth.bid_price = round(eth.mark_price * (1.0 - eth.base_slippage_bps / 10000.0), 2)
+                eth.ask_price = round(eth.mark_price * (1.0 + eth.base_slippage_bps / 10000.0), 2)
+                eth.change_pct = round(
+                    ((eth.mark_price - eth.session_open_price) / eth.session_open_price) * 100.0, 2
+                )
+
+                # Gentle simulated vol/funding drift
+                btc.volatility_ann_pct = round(
+                    max(25.0, min(180.0, btc.volatility_ann_pct + self._rng.gauss(0.0, 0.35))), 2
+                )
+                eth.volatility_ann_pct = round(
+                    max(30.0, min(220.0, eth.volatility_ann_pct + self._rng.gauss(0.0, 0.45))), 2
+                )
 
             acc = self._current_account()
+            coll_pre = compute_collision_report(
+                self.bots, self.manual_positions, self.assets, self.policy, acc, self.guardrails
+            )
+            # Append new market tick so bot rules evaluate latest price window
+            self.market_history.append(
+                MarketTickPoint(
+                    tick=self.tick_count,
+                    timestamp=now,
+                    btc_price=btc.mark_price,
+                    eth_price=eth.mark_price,
+                    btc_vol_pct=btc.volatility_ann_pct,
+                    eth_vol_pct=eth.volatility_ann_pct,
+                    equity=acc.equity_usd,
+                    gross_exposure_usd=coll_pre.total_gross_exposure_usd,
+                    correlated_exposure_usd=coll_pre.correlated_directional_exposure_usd,
+                )
+            )
+            self.market_history = self.market_history[-120:]
+
             caps = compute_effective_caps(self.policy, self.assets, self.guardrails)
 
             # Check Crash Brake automatic trigger
@@ -786,19 +953,46 @@ class SimulationEngine:
                 self._log(
                     category="CRASH_BRAKE_TRIGGERED",
                     severity="CRITICAL",
-                    source="CONDUCTOR_ENGINE",
+                    source="NEMESIS_ENGINE",
                     asset="PORTFOLIO",
                     summary="Crash Brake automatically engaged",
                     reason=self.policy.crash_brake_reason,
                     ts=now,
                 )
 
+            # Enforce human-approved active guardrails if live portfolio exceeds threshold
+            if self.guardrails:
+                self.cash_balance_usd, g_fee, g_slip, g_events = apply_active_guardrail_derisking(
+                    self.bots,
+                    self.manual_positions,
+                    self.assets,
+                    self.policy,
+                    self.guardrails,
+                    self.cash_balance_usd,
+                )
+                if g_events:
+                    self.total_fees_paid_usd += g_fee
+                    self.total_slippage_cost_usd += g_slip
+                    for msg in g_events:
+                        self._log(
+                            category="SIMULATED_FILL",
+                            severity="WARN",
+                            source="APPROVED_GUARDRAIL",
+                            asset="PORTFOLIO",
+                            summary=msg,
+                            reason=f"Active human-approved guardrail trimmed excess exposure (fee ${g_fee:.2f}, slip ${g_slip:.2f}).",
+                            ts=now,
+                        )
+
             # Advance Funding Clock countdown
             self.funding_countdown_seconds = max(0, self.funding_countdown_seconds - 1)
             if self.funding_countdown_seconds == 0:
                 self._execute_funding_settlement(now)
+                if self.demo.active and self.demo.current_step == 4:
+                    # Pause automatically upon Step 4 funding settlement so accumulated collision state remains intact for Steps 5-9
+                    self.sim_running = False
 
-            # Re-evaluate delayed signals queue
+            # Re-evaluate delayed signals queue against simulation clock
             remaining_delayed: list[DelayedSignalEntry] = []
             for entry in list(self.delayed_queue):
                 dec = arbitrate_signal(
@@ -823,12 +1017,13 @@ class SimulationEngine:
                     self._execute_decision(dec, re_eval=True)
             self.delayed_queue = remaining_delayed
 
-            # Trigger scheduled bot signals
-            for bot in self.bots:
-                if bot.status != BotStatus.ACTIVE:
-                    continue
-                if (now - bot.last_signal_ts) >= bot.signal_frequency_sec:
-                    self.trigger_bot_signal(bot.bot_id)
+            # Trigger scheduled bot rule evaluations using Simulation Clock (suppressed during Step 4 countdown hold)
+            if not (self.demo.active and self.demo.current_step == 4):
+                for bot in self.bots:
+                    if bot.status != BotStatus.ACTIVE:
+                        continue
+                    if (self.sim_elapsed_sec - bot.last_signal_sim_sec) >= bot.signal_frequency_sec:
+                        self.trigger_bot_signal(bot.bot_id)
 
             acc_end = self._current_account()
             coll = compute_collision_report(
@@ -839,20 +1034,11 @@ class SimulationEngine:
                 acc_end,
                 self.guardrails,
             )
-            self.market_history.append(
-                MarketTickPoint(
-                    tick=self.tick_count,
-                    timestamp=now,
-                    btc_price=btc.mark_price,
-                    eth_price=eth.mark_price,
-                    btc_vol_pct=btc.volatility_ann_pct,
-                    eth_vol_pct=eth.volatility_ann_pct,
-                    equity=acc_end.equity_usd,
-                    gross_exposure_usd=coll.total_gross_exposure_usd,
-                    correlated_exposure_usd=coll.correlated_directional_exposure_usd,
-                )
-            )
-            self.market_history = self.market_history[-120:]
+            # Update latest tick point with post-fill equity and exposure
+            if self.market_history:
+                self.market_history[-1].equity = acc_end.equity_usd
+                self.market_history[-1].gross_exposure_usd = coll.total_gross_exposure_usd
+                self.market_history[-1].correlated_exposure_usd = coll.correlated_directional_exposure_usd
             self._check_collision_alerts(now)
 
             if self.tick_count % 5 == 0 or force:
@@ -892,7 +1078,7 @@ class SimulationEngine:
 
     def settle_funding_now(self) -> ConductorSnapshot:
         with self._lock:
-            self._execute_funding_settlement(time.time())
+            self._execute_funding_settlement(self._sim_now())
             return self.get_snapshot()
 
     def update_funding_config(self, patch: FundingConfigUpdate) -> ConductorSnapshot:
@@ -962,9 +1148,15 @@ class SimulationEngine:
             if patch.expected_edge_bps is not None:
                 changes.append(f"edge {bot.expected_edge_bps:.1f}->{patch.expected_edge_bps:.1f} bps")
                 bot.expected_edge_bps = patch.expected_edge_bps
+            if patch.rules is not None:
+                for field, val in patch.rules.model_dump(exclude_none=True).items():
+                    old_val = getattr(bot.rules, field)
+                    if old_val != val:
+                        changes.append(f"rule.{field} {old_val}->{val}")
+                        setattr(bot.rules, field, val)
 
             reprice_positions(self.bots, self.manual_positions, self.assets)
-            now = time.time()
+            now = self._sim_now()
             self._log(
                 category="BOT_CONFIG_UPDATE",
                 severity="INFO",
@@ -995,7 +1187,7 @@ class SimulationEngine:
             )
             self.manual_positions.append(pos)
             reprice_positions(self.bots, self.manual_positions, self.assets)
-            now = time.time()
+            now = self._sim_now()
             self._log(
                 category="POSITION_MANUAL_UPDATE",
                 severity="WARN",
@@ -1033,7 +1225,7 @@ class SimulationEngine:
                     pos.quantity = round(patch.position_size_usd / max(mark, 1.0), 8)
                     pos.position_size_usd = round(patch.position_size_usd, 2)
             reprice_positions(self.bots, self.manual_positions, self.assets)
-            now = time.time()
+            now = self._sim_now()
             self._log(
                 category="POSITION_MANUAL_UPDATE",
                 severity="INFO",
@@ -1055,7 +1247,7 @@ class SimulationEngine:
             self.manual_positions = [
                 m for m in self.manual_positions if m.position_id != position_id
             ]
-            now = time.time()
+            now = self._sim_now()
             self._log(
                 category="POSITION_MANUAL_UPDATE",
                 severity="INFO",
@@ -1108,16 +1300,30 @@ class SimulationEngine:
                         f"Corr={self.policy.btc_eth_correlation:.2f}"
                     ),
                 )
-            self._check_collision_alerts(time.time())
+            self._check_collision_alerts(self._sim_now())
             self._persist_state()
             return self.get_snapshot()
 
     def set_sim_playback(self, running: bool | None = None, speed: float | None = None) -> ConductorSnapshot:
         with self._lock:
-            if running is not None:
+            notes: list[str] = []
+            if running is not None and running != self.sim_running:
                 self.sim_running = running
+                notes.append("RESUMED" if running else "PAUSED")
             if speed is not None:
-                self.sim_speed = max(0.5, min(5.0, speed))
+                clamped = max(0.25, min(8.0, speed))
+                if clamped != self.sim_speed:
+                    self.sim_speed = clamped
+                    notes.append(f"SPEED {clamped}x")
+            if notes:
+                self._log(
+                    category="SIM_PLAYBACK",
+                    severity="INFO",
+                    source="OPERATOR",
+                    asset="PORTFOLIO",
+                    summary=f"Simulation clock {', '.join(notes)}",
+                    reason=f"Sim clock at {_fmt_sim_hms(self.sim_elapsed_sec)} (tick {self.tick_count}), speed={self.sim_speed}x, running={self.sim_running}.",
+                )
             self._persist_state()
             return self.get_snapshot()
 
@@ -1145,7 +1351,8 @@ class SimulationEngine:
                 status="RUNNING",
                 config=config,
                 current_step=0,
-                total_steps=config.crash_speed_steps + max(8, config.crash_speed_steps // 3),
+                total_steps=config.calm_steps + config.crash_speed_steps + max(6, config.crash_speed_steps // 3),
+                calm_steps=config.calm_steps,
                 steps=[],
             )
             return self.get_snapshot()
@@ -1179,10 +1386,13 @@ class SimulationEngine:
                 severity="WARN",
                 source="BLACK_SWAN_SIM",
                 asset="PORTFOLIO",
-                summary=f"Black Swan started (-{config.crash_depth_pct:.0f}% crash, {config.volatility_pct:.0f}% vol)",
+                summary=(
+                    f"Black Swan started (BTC -{config.btc_crash_pct:.0f}% / ETH -{config.eth_crash_pct:.0f}%, "
+                    f"{config.volatility_pct:.0f}% vol)"
+                ),
                 reason=(
-                    f"Twin-fleet comparison running over {config.crash_speed_steps} crash steps: "
-                    f"funding shock {config.funding_shock_bps:+.0f} bps, slippage +{config.slippage_shock_bps:.0f} bps."
+                    f"Twin-portfolio path: {config.calm_steps} calm steps -> {config.crash_speed_steps} crash steps | "
+                    f"Funding shock {config.funding_shock_bps:+.0f} bps, Slippage +{config.slippage_shock_bps:.0f} bps."
                 ),
             )
 
@@ -1213,16 +1423,28 @@ class SimulationEngine:
                 source="BLACK_SWAN_SIM",
                 asset="PORTFOLIO",
                 summary=(
-                    f"Black Swan finished: Protected saved ${res.capital_saved_usd:+,.0f} "
-                    f"(DD {prot.max_drawdown_pct:.1f}% vs {unp.max_drawdown_pct:.1f}%)"
+                    f"Black Swan finished: Net Delta ${res.capital_saved_usd:+,.0f} "
+                    f"(Calm Sacrificed ${res.profit_sacrificed_calm_usd:+,.0f}, Crash Avoided ${res.losses_avoided_crash_usd:+,.0f})"
                 ),
                 reason=(
-                    f"Fleet A (Unprotected): P&L ${unp.net_pnl_usd:+,.0f}, MaxDD {unp.max_drawdown_pct:.1f}%, "
-                    f"Liquidated={unp.liquidated}. Fleet B (CONDUCTOR): P&L ${prot.net_pnl_usd:+,.0f}, "
+                    f"Portfolio A (Uncoordinated): P&L ${unp.net_pnl_usd:+,.0f} (Calm ${unp.calm_pnl_usd:+,.0f}, Crash ${unp.crash_pnl_usd:+,.0f}), "
+                    f"MaxDD {unp.max_drawdown_pct:.1f}%, Liquidated={unp.liquidated}. "
+                    f"Portfolio B (NEMESIS): P&L ${prot.net_pnl_usd:+,.0f} (Calm ${prot.calm_pnl_usd:+,.0f}, Crash ${prot.crash_pnl_usd:+,.0f}), "
                     f"MaxDD {prot.max_drawdown_pct:.1f}%, Blocked={prot.signals_blocked}, Reduced={prot.signals_reduced}."
                 ),
-                metadata={"run_id": res.run_id, "capital_saved_usd": res.capital_saved_usd},
+                metadata={
+                    "run_id": res.run_id,
+                    "capital_saved_usd": res.capital_saved_usd,
+                    "profit_sacrificed_calm_usd": res.profit_sacrificed_calm_usd,
+                    "losses_avoided_crash_usd": res.losses_avoided_crash_usd,
+                },
             )
+            if self.demo.active:
+                has_active_gr = any(g.status == GuardrailStatus.ACTIVE for g in self.guardrails)
+                done_steps = [5, 6, 9] if has_active_gr else [5, 6]
+                for s in done_steps:
+                    if s not in self.demo.completed_steps:
+                        self.demo.completed_steps.append(s)
             self.db.save_simulation_run(res.run_id, "BLACK_SWAN", time.time(), res.model_dump())
 
     def run_red_team(self, config: RedTeamConfig) -> RedTeamResult:
@@ -1267,10 +1489,17 @@ class SimulationEngine:
         ):
             last_snap = snap
             if snap.status == "COMPLETED" and snap.worst_case_scenario is not None:
+                proposal = propose_guardrail_from_worst_case(
+                    snap.worst_case_scenario,
+                    policy,
+                    guardrails,
+                    initial_assets=assets,
+                    initial_bots=bots,
+                    initial_manual=manual,
+                    initial_cash=cash,
+                    initial_capital=cap,
+                )
                 with self._lock:
-                    proposal = propose_guardrail_from_worst_case(
-                        snap.worst_case_scenario, self.policy, self.guardrails
-                    )
                     snap.proposed_guardrail_id = proposal.guardrail_id
                     self.red_team_result = snap
                     self.guardrails.insert(0, proposal)
@@ -1310,6 +1539,8 @@ class SimulationEngine:
                 reason=f"{proposal.description} Rationale: {proposal.rationale}",
                 metadata={"guardrail_id": proposal.guardrail_id, "status": proposal.status.value},
             )
+            if self.demo.active and 7 not in self.demo.completed_steps:
+                self.demo.completed_steps.append(7)
             self.db.save_simulation_run(res.run_id, "RED_TEAM", time.time(), res.model_dump())
 
     def review_guardrail(self, guardrail_id: str, approve: bool) -> ConductorSnapshot:
@@ -1317,7 +1548,7 @@ class SimulationEngine:
             gr = next((g for g in self.guardrails if g.guardrail_id == guardrail_id), None)
             if gr is None:
                 raise ValueError(f"Unknown guardrail_id: {guardrail_id}")
-            now = time.time()
+            now = self._sim_now()
             gr.status = GuardrailStatus.ACTIVE if approve else GuardrailStatus.REJECTED
             gr.reviewed_at = now
             gr.reviewed_by = "HUMAN_OPERATOR"
@@ -1342,6 +1573,8 @@ class SimulationEngine:
                 metadata={"guardrail_id": gr.guardrail_id, "rule_type": gr.rule_type.value},
                 ts=now,
             )
+            if self.demo.active and approve and 8 not in self.demo.completed_steps:
+                self.demo.completed_steps.append(8)
             self._check_collision_alerts(now)
             self._persist_state()
             return self.get_snapshot()
@@ -1368,5 +1601,457 @@ class SimulationEngine:
         with self._lock:
             self.db.clear_all_for_reset()
             self._init_defaults(log_reset=True)
+            self._persist_state()
+            return self.get_snapshot()
+
+    def start_or_reset_demo(self) -> ConductorSnapshot:
+        """Restore clean Step 1 starting conditions for the 10-step Guided Judging Demo."""
+        with self._lock:
+            self.db.clear_all_for_reset()
+            self._init_defaults(log_reset=False)
+            self.sim_running = False
+            self.sim_speed = 1.0
+            self.manual_positions = []
+            self.funding_interval_seconds = 120
+            self.funding_countdown_seconds = 18
+
+            # Initialize 4 individually safe bots with comfortable headroom & low shared exposure
+            safe_sizes = {
+                "btc_trend_follower": (40000.0, Direction.LONG, 93800.0, 120000.0),
+                "btc_dip_buyer": (30000.0, Direction.LONG, 94100.0, 100000.0),
+                "eth_volatility_strategy": (25000.0, Direction.LONG, 3290.0, 90000.0),
+                "btc_carry_strategy": (18000.0, Direction.SHORT, 94600.0, 80000.0),
+            }
+            for b in self.bots:
+                sz, d, entry, limit = safe_sizes[b.bot_id]
+                mark = self.assets[b.asset].mark_price
+                b.direction = d
+                b.position_size_usd = sz
+                b.quantity = round(sz / max(mark, 1.0), 8)
+                b.entry_price = entry
+                b.risk_limit_usd = limit
+                b.status = BotStatus.ACTIVE
+                b.last_signal_sim_sec = 0
+
+            reprice_positions(self.bots, self.manual_positions, self.assets)
+            acc = self._current_account()
+            self.peak_equity_usd = acc.equity_usd
+            self.max_drawdown_pct = 0.0
+            coll = compute_collision_report(
+                self.bots, self.manual_positions, self.assets, self.policy, acc, self.guardrails
+            )
+            self._last_collision_warn_keys = {w.warning_id for w in coll.warnings}
+            self.market_history = [
+                MarketTickPoint(
+                    tick=0,
+                    timestamp=self._sim_now(),
+                    btc_price=self.assets["BTC-PERP"].mark_price,
+                    eth_price=self.assets["ETH-PERP"].mark_price,
+                    btc_vol_pct=self.assets["BTC-PERP"].volatility_ann_pct,
+                    eth_vol_pct=self.assets["ETH-PERP"].volatility_ann_pct,
+                    equity=acc.equity_usd,
+                    gross_exposure_usd=coll.total_gross_exposure_usd,
+                    correlated_exposure_usd=coll.correlated_directional_exposure_usd,
+                )
+            ]
+            self.demo = DemoState(
+                active=True,
+                current_step=1,
+                completed_steps=[],
+                funding_probe_decision_id=None,
+                step_note=(
+                    f"Step 1 ready: 4 individually safe bots initialized "
+                    f"(max bot util {coll.max_individual_bot_utilization_pct:.1f}%, "
+                    f"shared cap {coll.correlated_cap_utilization_pct:.1f}%)."
+                ),
+            )
+            self._log(
+                category="SYSTEM_RESET",
+                severity="INFO",
+                source="GUIDED_DEMO",
+                asset="PORTFOLIO",
+                summary="Guided Demo reset: Step 1 — Four individually safe bots initialized",
+                reason=(
+                    f"Clean starting conditions restored: max individual bot cap {coll.max_individual_bot_utilization_pct:.1f}%, "
+                    f"combined correlated exposure ${coll.correlated_directional_exposure_usd:,.0f} "
+                    f"({coll.correlated_cap_utilization_pct:.1f}% of ${coll.correlated_cap_usd:,.0f} cap)."
+                ),
+                metadata={"demo_step": 1, "simulated": True},
+            )
+            self._persist_state()
+            return self.get_snapshot()
+
+    def exit_demo(self) -> ConductorSnapshot:
+        with self._lock:
+            self.demo.active = False
+            self._persist_state()
+            return self.get_snapshot()
+
+    def _mark_demo_step_done(self, step: int) -> None:
+        if step not in self.demo.completed_steps:
+            self.demo.completed_steps.append(step)
+
+    def prepare_demo_step(
+        self,
+        step_num: int,
+        execute: bool = True,
+    ) -> dict[str, Any]:
+        """Execute deterministic state transitions for Guided Demo Steps 1-10."""
+        if step_num < 1 or step_num > 10:
+            raise ValueError(f"Invalid demo step {step_num}; must be 1..10")
+
+        if step_num == 1 and execute:
+            snap = self.start_or_reset_demo()
+            return {"snapshot": snap, "async_action": None, "config": None}
+
+        with self._lock:
+            self.demo.active = True
+            self.demo.current_step = step_num
+            async_action: str | None = None
+            async_cfg: Any = None
+
+            if step_num == 2 and execute and 2 not in self.demo.completed_steps:
+                self.sim_running = False
+                for _ in range(2):
+                    self.step_tick(force=True)
+                for b_id, size_usd, edge in [
+                    ("btc_trend_follower", 32000.0, 24.0),
+                    ("btc_dip_buyer", 28000.0, 22.0),
+                    ("eth_volatility_strategy", 30000.0, 25.0),
+                ]:
+                    b = next(bot for bot in self.bots if bot.bot_id == b_id)
+                    self.submit_signal_probe(
+                        SignalProbeRequest(
+                            bot_id=b_id,
+                            action=SignalAction.BUY,
+                            direction=Direction.LONG,
+                            requested_notional_usd=size_usd,
+                            price_offset_pct=0.0,
+                            signal_age_sec=0.3,
+                            ttl_sec=20.0,
+                            expected_edge_bps=edge,
+                        )
+                    )
+                self.step_tick(force=True)
+                coll = compute_collision_report(
+                    self.bots,
+                    self.manual_positions,
+                    self.assets,
+                    self.policy,
+                    self._current_account(),
+                    self.guardrails,
+                )
+                self._mark_demo_step_done(1)
+                self._mark_demo_step_done(2)
+                self.demo.step_note = (
+                    f"Step 2 complete: 3 BUY signals executed; positions accumulated while every bot remains individually <= "
+                    f"{coll.max_individual_bot_utilization_pct:.1f}% (shared cap {coll.correlated_cap_utilization_pct:.1f}%)."
+                )
+
+            elif step_num == 3 and execute and 3 not in self.demo.completed_steps:
+                self.sim_running = False
+                if 2 not in self.demo.completed_steps:
+                    self.prepare_demo_step(2, execute=True)
+                    self.demo.current_step = 3
+                self.submit_signal_probe(
+                    SignalProbeRequest(
+                        bot_id="btc_dip_buyer",
+                        action=SignalAction.BUY,
+                        direction=Direction.LONG,
+                        requested_notional_usd=18000.0,
+                        price_offset_pct=0.0,
+                        signal_age_sec=0.3,
+                        ttl_sec=20.0,
+                        expected_edge_bps=22.0,
+                    )
+                )
+                self.submit_signal_probe(
+                    SignalProbeRequest(
+                        bot_id="btc_trend_follower",
+                        action=SignalAction.BUY,
+                        direction=Direction.LONG,
+                        requested_notional_usd=20000.0,
+                        price_offset_pct=0.0,
+                        signal_age_sec=0.3,
+                        ttl_sec=20.0,
+                        expected_edge_bps=24.0,
+                    )
+                )
+                if not self.manual_positions:
+                    self.add_manual_position(
+                        ManualPositionCreate(
+                            label="Discretionary Desk Long",
+                            asset="BTC-PERP",
+                            direction=Direction.LONG,
+                            position_size_usd=48000.0,
+                        )
+                    )
+                self.step_tick(force=True)
+                coll = compute_collision_report(
+                    self.bots,
+                    self.manual_positions,
+                    self.assets,
+                    self.policy,
+                    self._current_account(),
+                    self.guardrails,
+                )
+                self._mark_demo_step_done(3)
+                self.demo.step_note = (
+                    f"Step 3 collision revealed: Max individual bot cap is {coll.max_individual_bot_utilization_pct:.1f}% (safe), "
+                    f"yet combined correlated exposure reached ${coll.correlated_directional_exposure_usd:,.0f} "
+                    f"({coll.correlated_cap_utilization_pct:.1f}% of ${coll.correlated_cap_usd:,.0f} shared limit)."
+                )
+
+            elif step_num == 4 and execute:
+                self.sim_running = False
+                if 3 not in self.demo.completed_steps:
+                    self.prepare_demo_step(3, execute=True)
+                    self.demo.current_step = 4
+                if 4 not in self.demo.completed_steps:
+                    self.update_funding_config(
+                        FundingConfigUpdate(
+                            interval_seconds=120,
+                            countdown_seconds=10,
+                            btc_funding_rate_8h_bps=16.0,
+                            eth_funding_rate_8h_bps=10.5,
+                        )
+                    )
+                    dec = self.submit_signal_probe(
+                        SignalProbeRequest(
+                            bot_id="btc_trend_follower",
+                            action=SignalAction.BUY,
+                            direction=Direction.LONG,
+                            requested_notional_usd=15000.0,
+                            price_offset_pct=0.0,
+                            signal_age_sec=0.4,
+                            ttl_sec=20.0,
+                            expected_edge_bps=18.0,
+                        )
+                    )
+                    self.demo.funding_probe_decision_id = dec.decision_id
+                    # Pause auto-bot noise briefly so countdown approaches 00:00 cleanly while signal stays focused
+                    for b in self.bots:
+                        b.last_signal_sim_sec = self.sim_elapsed_sec
+                    self.sim_running = True
+                    self.sim_speed = 1.0
+                    self._mark_demo_step_done(4)
+                    self.demo.step_note = (
+                        f"Step 4 active: Funding countdown at {self.funding_countdown_seconds}s (<=30s snapshot window -> 100% weight); "
+                        f"incoming BTC LONG cost {dec.total_cost_bps:.1f} bps vs 18.0 bps edge was {dec.outcome.value}."
+                    )
+
+            elif step_num == 5:
+                self.sim_running = False
+                if self.black_swan_result.status == "IDLE":
+                    self.black_swan_result.config = BlackSwanConfig(
+                        btc_crash_pct=30.0,
+                        eth_crash_pct=36.0,
+                        crash_speed_steps=30,
+                        volatility_pct=195.0,
+                        funding_shock_bps=-70.0,
+                        slippage_shock_bps=80.0,
+                        calm_steps=10,
+                        btc_eth_correlation=0.92,
+                        seed=42,
+                    )
+                self.demo.step_note = (
+                    "Step 5: Configure BTC/ETH crash depth, speed, volatility, funding shock, and slippage, then press TRIGGER BLACK SWAN."
+                )
+
+            elif step_num == 6:
+                self.sim_running = False
+                if execute and self.black_swan_result.status == "IDLE":
+                    async_action = "BLACK_SWAN"
+                    async_cfg = copy.deepcopy(self.black_swan_result.config)
+                    self.demo.step_note = "Step 6: Streaming twin-fleet Black Swan simulation (Portfolio A vs Portfolio B)..."
+                else:
+                    self.demo.step_note = "Step 6: Side-by-side comparison of Portfolio A (Uncoordinated) vs Portfolio B (NEMESIS)."
+
+            elif step_num == 7:
+                self.sim_running = False
+                if execute and self.red_team_result.status == "IDLE":
+                    async_action = "RED_TEAM"
+                    async_cfg = copy.deepcopy(self.red_team_result.config)
+                    async_cfg.generations = 8
+                    self.demo.step_note = "Step 7: Running Red Team Genetic Algorithm to evolve worse bounded stress scenarios..."
+                else:
+                    self.demo.step_note = "Step 7: Configure and evolve bounded Red Team scenarios to discover worst-case vulnerabilities."
+
+            elif step_num == 8:
+                self.sim_running = False
+                if execute and self.red_team_result.status == "IDLE":
+                    async_action = "RED_TEAM"
+                    async_cfg = copy.deepcopy(self.red_team_result.config)
+                    async_cfg.generations = 8
+                    self.demo.step_note = "Step 8: Running Red Team GA first to generate a verifiable guardrail proposal..."
+                else:
+                    pending = [g for g in self.guardrails if g.status == GuardrailStatus.PENDING_APPROVAL]
+                    if pending:
+                        self.demo.step_note = f"Step 8: Review '{pending[0].title}' crash test & calm opportunity cost, then click APPROVE GUARDRAIL."
+                    else:
+                        self.demo.step_note = "Step 8: Proposed guardrail governance ready."
+
+            elif step_num == 9:
+                self.sim_running = False
+                active_gr = [g for g in self.guardrails if g.status == GuardrailStatus.ACTIVE]
+                if not active_gr:
+                    raise ValueError(
+                        "Approve the proposed guardrail in Step 8 before replaying the scenario."
+                    )
+                if execute:
+                    worst = self.red_team_result.worst_case_scenario
+                    if worst is not None:
+                        replay_cfg = BlackSwanConfig(
+                            btc_crash_pct=worst.crash_depth_pct,
+                            eth_crash_pct=min(80.0, round(worst.crash_depth_pct * 1.16, 1)),
+                            crash_speed_steps=worst.crash_speed_steps,
+                            volatility_pct=worst.volatility_pct,
+                            funding_shock_bps=worst.funding_rate_bps,
+                            slippage_shock_bps=worst.slippage_bps,
+                            calm_steps=8,
+                            btc_eth_correlation=worst.btc_eth_correlation,
+                            seed=42,
+                        )
+                    else:
+                        replay_cfg = copy.deepcopy(self.black_swan_result.config)
+                    async_action = "BLACK_SWAN"
+                    async_cfg = replay_cfg
+                    self.demo.step_note = (
+                        f"Step 9: Replaying stress scenario (-{replay_cfg.btc_crash_pct:.1f}% BTC) with human-approved guardrail ACTIVE."
+                    )
+
+            elif step_num == 10:
+                self.sim_running = False
+                self._mark_demo_step_done(10)
+                self.demo.step_note = (
+                    "Step 10: Final 3-way performance comparison (Uncoordinated vs Base NEMESIS vs Guardrail-Protected) and persistent SQLite Audit Trail."
+                )
+
+            self._persist_state()
+            return {
+                "snapshot": self.get_snapshot(),
+                "async_action": async_action,
+                "config": async_cfg,
+            }
+
+    def _reanchor_positions_for_mark(self, symbol: str, old_mark: float, new_mark: float) -> None:
+        if old_mark <= 0 or new_mark <= 0:
+            return
+        scale = new_mark / old_mark
+        for b in self.bots:
+            if b.asset == symbol:
+                b.entry_price = round(b.entry_price * scale, 2)
+                b.quantity = round(b.position_size_usd / new_mark, 8)
+        for m in self.manual_positions:
+            if m.asset == symbol:
+                m.entry_price = round(m.entry_price * scale, 2)
+                m.quantity = round(m.position_size_usd / new_mark, 8)
+
+    def apply_live_delta_quotes(
+        self,
+        quotes: dict[str, dict[str, Any]],
+        reanchor_positions: bool = False,
+    ) -> None:
+        with self._lock:
+            for sym in ("BTC-PERP", "ETH-PERP"):
+                q = quotes.get(sym)
+                if not q:
+                    continue
+                asset = self.assets[sym]
+                old_mark = asset.mark_price
+                new_mark = float(q["mark_price"])
+                if reanchor_positions:
+                    self._reanchor_positions_for_mark(sym, old_mark, new_mark)
+
+                asset.mark_price = new_mark
+                asset.index_price = float(q["index_price"])
+                asset.bid_price = float(q["bid_price"])
+                asset.ask_price = float(q["ask_price"])
+                asset.funding_rate_8h_bps = float(q["funding_rate_8h_bps"])
+                asset.change_pct = float(q["change_pct"])
+                asset.base_slippage_bps = round(max(1.5, float(q["spread_bps"]) * 0.65), 2)
+                asset.session_open_price = round(
+                    new_mark / max(0.2, 1.0 + asset.change_pct / 100.0), 2
+                )
+
+            self.feed_status = "LIVE_DELTA_CONNECTED"
+            self.feed_last_updated = time.time()
+            self.feed_exchange_source = "api.india.delta.exchange (Read-Only)"
+            reprice_positions(self.bots, self.manual_positions, self.assets)
+
+    def set_feed_error(self, err: str) -> None:
+        with self._lock:
+            self.feed_status = f"LIVE_DELTA_ERROR: {err[:120]}"
+
+    def set_market_data_mode(
+        self,
+        mode: str,
+        initial_quotes: dict[str, dict[str, Any]] | None = None,
+    ) -> ConductorSnapshot:
+        with self._lock:
+            if mode == "LIVE_DELTA":
+                if not initial_quotes:
+                    raise ValueError("Live Delta Exchange quotes required to enable LIVE_DELTA mode")
+                self.market_data_mode = "LIVE_DELTA"
+                self.apply_live_delta_quotes(initial_quotes, reanchor_positions=True)
+                self._log(
+                    category="DATA_MODE_CHANGE",
+                    severity="INFO",
+                    source="DELTA_FEED",
+                    asset="PORTFOLIO",
+                    summary="Switched to Live Delta Exchange public feed (Paper Execution)",
+                    reason=(
+                        f"Streaming live read-only BTCUSD (${self.assets['BTC-PERP'].mark_price:,.2f}, "
+                        f"funding {self.assets['BTC-PERP'].funding_rate_8h_bps:+.2f} bps) and "
+                        f"ETHUSD (${self.assets['ETH-PERP'].mark_price:,.2f}). Orders remain paper/simulated."
+                    ),
+                )
+            else:
+                self.market_data_mode = "SIMULATED"
+                self.feed_status = "SIMULATED_WALK"
+                self.feed_last_updated = None
+                self.feed_exchange_source = "SIMULATED_LOCAL"
+                for sym, base_px, base_open, base_fund, base_slip in [
+                    ("BTC-PERP", 94500.0, 93900.0, 1.5, 3.5),
+                    ("ETH-PERP", 3320.0, 3295.0, 1.2, 4.5),
+                ]:
+                    asset = self.assets[sym]
+                    self._reanchor_positions_for_mark(sym, asset.mark_price, base_px)
+                    asset.mark_price = base_px
+                    asset.index_price = round(base_px * (1.0 - base_fund / 100000.0), 2)
+                    asset.bid_price = round(base_px * (1.0 - base_slip / 10000.0), 2)
+                    asset.ask_price = round(base_px * (1.0 + base_slip / 10000.0), 2)
+                    asset.funding_rate_8h_bps = base_fund
+                    asset.base_slippage_bps = base_slip
+                    asset.session_open_price = base_open
+                    asset.change_pct = round(((base_px - base_open) / base_open) * 100.0, 2)
+                reprice_positions(self.bots, self.manual_positions, self.assets)
+                self._log(
+                    category="DATA_MODE_CHANGE",
+                    severity="INFO",
+                    source="NEMESIS_ENGINE",
+                    asset="PORTFOLIO",
+                    summary="Switched back to Pure Simulation Mode",
+                    reason="Synthetic correlated random-walk ticks and simulated funding schedules restored.",
+                )
+
+            acc = self._current_account()
+            coll = compute_collision_report(
+                self.bots, self.manual_positions, self.assets, self.policy, acc, self.guardrails
+            )
+            if self.market_history:
+                self.market_history.append(
+                    MarketTickPoint(
+                        tick=self.tick_count,
+                        timestamp=self._sim_now(),
+                        btc_price=self.assets["BTC-PERP"].mark_price,
+                        eth_price=self.assets["ETH-PERP"].mark_price,
+                        btc_vol_pct=self.assets["BTC-PERP"].volatility_ann_pct,
+                        eth_vol_pct=self.assets["ETH-PERP"].volatility_ann_pct,
+                        equity=acc.equity_usd,
+                        gross_exposure_usd=coll.total_gross_exposure_usd,
+                        correlated_exposure_usd=coll.correlated_directional_exposure_usd,
+                    )
+                )
             self._persist_state()
             return self.get_snapshot()

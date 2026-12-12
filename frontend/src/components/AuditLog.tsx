@@ -1,10 +1,16 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshCw, Search } from 'lucide-react';
 import { apiRequest } from '../hooks/useConductorSocket';
 import type { AuditLogEntry } from '../types/conductor';
 
 interface AuditLogProps {
   liveLogs: AuditLogEntry[];
+}
+
+function formatCategoryLabel(cat: string): string {
+  if (cat === 'SIMULATED_FILL') return 'ORDER_FILL';
+  if (cat === 'SIM_PLAYBACK') return 'ENGINE_CLOCK';
+  return cat;
 }
 
 export function AuditLog({ liveLogs }: AuditLogProps) {
@@ -15,12 +21,30 @@ export function AuditLog({ liveLogs }: AuditLogProps) {
   const [filteredLogs, setFilteredLogs] = useState<AuditLogEntry[]>(liveLogs);
   const [selectedLog, setSelectedLog] = useState<AuditLogEntry | null>(null);
   const [loading, setLoading] = useState(false);
+  const [queryError, setQueryError] = useState<string | null>(null);
+  const lastHandledResetIdRef = useRef<number>(liveLogs.find((l) => l.category === 'SYSTEM_RESET')?.log_id ?? 0);
 
   const hasFilters =
     category !== 'ALL' || severity !== 'ALL' || asset !== 'ALL' || search.trim() !== '';
 
-  const fetchFiltered = async () => {
+  const matchesActiveFilters = useCallback(
+    (entry: AuditLogEntry) => {
+      if (category !== 'ALL' && entry.category !== category) return false;
+      if (severity !== 'ALL' && entry.severity !== severity) return false;
+      if (asset !== 'ALL' && entry.asset !== asset) return false;
+      if (search.trim()) {
+        const q = search.trim().toLowerCase();
+        const hay = `${entry.summary} ${entry.reason} ${entry.source}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    },
+    [category, severity, asset, search]
+  );
+
+  const fetchFiltered = useCallback(async () => {
     setLoading(true);
+    setQueryError(null);
     try {
       const params = new URLSearchParams({ limit: '250' });
       if (category !== 'ALL') params.set('category', category);
@@ -29,20 +53,30 @@ export function AuditLog({ liveLogs }: AuditLogProps) {
       if (search.trim()) params.set('search', search.trim());
       const rows = await apiRequest<AuditLogEntry[]>(`/api/audit-logs?${params.toString()}`);
       setFilteredLogs(rows);
+    } catch (err) {
+      setQueryError(err instanceof Error ? err.message : 'Failed to query audit database');
     } finally {
       setLoading(false);
     }
-  };
+  }, [category, severity, asset, search]);
 
-  const latestLogId = liveLogs[0]?.log_id ?? 0;
+  const latestResetLog = liveLogs.find((l) => l.category === 'SYSTEM_RESET');
+  const latestResetId = latestResetLog?.log_id ?? 0;
 
-  // Clear stale selection if reset wiped or replaced the log history
+  // Detect global RESET (new SYSTEM_RESET audit entry) and clear stale table & inspector
   useEffect(() => {
-    if (selectedLog && !liveLogs.some((l) => l.log_id === selectedLog.log_id)) {
+    if (latestResetId > 0 && latestResetId !== lastHandledResetIdRef.current) {
+      lastHandledResetIdRef.current = latestResetId;
       setSelectedLog(null);
+      if (hasFilters) {
+        void fetchFiltered();
+      } else {
+        setFilteredLogs(liveLogs);
+      }
     }
-  }, [liveLogs, selectedLog]);
+  }, [latestResetId, liveLogs, hasFilters, fetchFiltered]);
 
+  // Query SQLite only when filter criteria change
   useEffect(() => {
     if (!hasFilters) {
       setFilteredLogs(liveLogs);
@@ -52,7 +86,23 @@ export function AuditLog({ liveLogs }: AuditLogProps) {
       void fetchFiltered();
     }, 150);
     return () => window.clearTimeout(timer);
-  }, [hasFilters, latestLogId, category, severity, asset, search]);
+  }, [hasFilters, category, severity, asset, search, fetchFiltered]);
+
+  // Merge newly streamed matching events client-side without extra HTTP polling
+  useEffect(() => {
+    if (!hasFilters) {
+      setFilteredLogs(liveLogs);
+      return;
+    }
+    const newMatches = liveLogs.filter(matchesActiveFilters);
+    if (newMatches.length === 0) return;
+    setFilteredLogs((prev) => {
+      const existingIds = new Set(prev.map((r) => r.log_id));
+      const additions = newMatches.filter((r) => !existingIds.has(r.log_id));
+      if (additions.length === 0) return prev;
+      return [...additions, ...prev].slice(0, 250);
+    });
+  }, [liveLogs, hasFilters, matchesActiveFilters]);
 
   const categories = [
     'ALL',
@@ -61,12 +111,14 @@ export function AuditLog({ liveLogs }: AuditLogProps) {
     'ARBITRATION_REDUCE',
     'ARBITRATION_DELAY',
     'ARBITRATION_BLOCK',
+    'ARBITRATION_HOLD',
     'SIMULATED_FILL',
     'RISK_WARNING',
     'BOT_CONFIG_UPDATE',
     'POSITION_MANUAL_UPDATE',
     'FUNDING_SETTLEMENT',
     'CRASH_BRAKE_TRIGGERED',
+    'SIM_PLAYBACK',
     'BLACK_SWAN_COMPLETED',
     'RED_TEAM_RUN',
     'GUARDRAIL_PROPOSED',
@@ -81,22 +133,21 @@ export function AuditLog({ liveLogs }: AuditLogProps) {
         <div className="panel-title-wrap">
           <span className="panel-title">7. Persistent Audit Log (SQLite)</span>
           <span className="panel-subtitle">
-            Every signal, arbitration decision, simulated fill, risk event, guardrail &amp; approval
+            Every signal, arbitration decision, order fill, risk event, guardrail &amp; approval
           </span>
         </div>
         <span className="pill">{filteredLogs.length} RECORDS</span>
       </div>
 
       <div className="panel-body">
+        {queryError && (
+          <div className="alert-box critical" style={{ fontSize: '11.5px', color: '#fca5a5' }}>
+            Audit Query Error: {queryError}
+          </div>
+        )}
+
         {/* Filter Controls */}
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: '1.3fr 0.9fr 0.9fr 1.6fr auto',
-            gap: '8px',
-            alignItems: 'end',
-          }}
-        >
+        <div className="audit-filter-grid">
           <div>
             <label className="field-label" htmlFor="audit-category">Event Category</label>
             <select
@@ -107,7 +158,7 @@ export function AuditLog({ liveLogs }: AuditLogProps) {
             >
               {categories.map((c) => (
                 <option key={c} value={c}>
-                  {c}
+                  {formatCategoryLabel(c)}
                 </option>
               ))}
             </select>
@@ -158,8 +209,8 @@ export function AuditLog({ liveLogs }: AuditLogProps) {
             disabled={loading}
             onClick={fetchFiltered}
           >
-            {loading ? <RefreshCw size={12} /> : <Search size={12} />}
-            QUERY DB
+            {loading ? <RefreshCw size={12} className="spin" /> : <Search size={12} />}
+            {loading ? 'QUERYING...' : 'QUERY DB'}
           </button>
         </div>
 
@@ -192,7 +243,7 @@ export function AuditLog({ liveLogs }: AuditLogProps) {
                         {log.iso_time.slice(11, 23)}
                       </td>
                       <td className="mono" style={{ fontSize: '10.5px' }}>
-                        {log.category}
+                        {formatCategoryLabel(log.category)}
                       </td>
                       <td>
                         <span
@@ -238,7 +289,7 @@ export function AuditLog({ liveLogs }: AuditLogProps) {
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <span className="mono" style={{ fontWeight: 600 }}>
-                    #{selectedLog.log_id} · {selectedLog.category}
+                    #{selectedLog.log_id} · {formatCategoryLabel(selectedLog.category)}
                   </span>
                   <span
                     className={`pill ${

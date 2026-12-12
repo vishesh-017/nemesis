@@ -9,6 +9,8 @@ export function TelemetryStrip({ snapshot }: TelemetryStripProps) {
   const btc = snapshot.assets.find((a) => a.symbol === 'BTC-PERP')!;
   const eth = snapshot.assets.find((a) => a.symbol === 'ETH-PERP')!;
   const { account, collision, funding, guardrails } = snapshot;
+  const isLiveDelta = snapshot.market_data_mode === 'LIVE_DELTA';
+  const feedTag = isLiveDelta ? '[DELTA LIVE]' : '[SYNTH]';
 
   const activeGuardrails = guardrails.filter((g) => g.status === 'ACTIVE').length;
   const pendingGuardrails = guardrails.filter((g) => g.status === 'PENDING_APPROVAL').length;
@@ -28,9 +30,9 @@ export function TelemetryStrip({ snapshot }: TelemetryStripProps) {
         : '';
 
   return (
-    <section className="telemetry-strip" aria-label="Live simulated market and portfolio telemetry">
+    <section className="telemetry-strip" aria-label="Live market and portfolio telemetry">
       <div className="telemetry-cell">
-        <span className="telemetry-label">BTC-PERP [SIM]</span>
+        <span className="telemetry-label">BTC-PERP {feedTag}</span>
         <div className="telemetry-value">
           <span>{fmtPrice(btc.mark_price)}</span>
           <span className={`telemetry-sub ${btc.change_pct >= 0 ? 'text-pos' : 'text-neg'}`}>
@@ -38,12 +40,12 @@ export function TelemetryStrip({ snapshot }: TelemetryStripProps) {
           </span>
         </div>
         <span className="telemetry-sub">
-          Vol {btc.volatility_ann_pct.toFixed(1)}% · Fund {fmtBps(btc.funding_rate_8h_bps, true)}
+          Vol {btc.volatility_ann_pct.toFixed(0)}% · Fund {fmtBps(btc.funding_rate_8h_bps, true)}
         </span>
       </div>
 
       <div className="telemetry-cell">
-        <span className="telemetry-label">ETH-PERP [SIM]</span>
+        <span className="telemetry-label">ETH-PERP {feedTag}</span>
         <div className="telemetry-value">
           <span>{fmtPrice(eth.mark_price)}</span>
           <span className={`telemetry-sub ${eth.change_pct >= 0 ? 'text-pos' : 'text-neg'}`}>
@@ -51,31 +53,31 @@ export function TelemetryStrip({ snapshot }: TelemetryStripProps) {
           </span>
         </div>
         <span className="telemetry-sub">
-          Vol {eth.volatility_ann_pct.toFixed(1)}% · Fund {fmtBps(eth.funding_rate_8h_bps, true)}
+          Vol {eth.volatility_ann_pct.toFixed(0)}% · Fund {fmtBps(eth.funding_rate_8h_bps, true)}
         </span>
       </div>
 
       <div className="telemetry-cell">
         <span className="telemetry-label">Portfolio Equity</span>
         <div className="telemetry-value">
-          <span>{fmtUsd(account.equity_usd, false, 2)}</span>
+          <span>{fmtUsd(account.equity_usd, false, 0)}</span>
           <span className={`telemetry-sub ${account.unrealized_pnl_usd >= 0 ? 'text-pos' : 'text-neg'}`}>
             {fmtUsd(account.unrealized_pnl_usd, true, 0)} uPnL
           </span>
         </div>
         <span className="telemetry-sub">
-          Cash {fmtUsd(account.cash_balance_usd)} · DD {account.current_drawdown_pct.toFixed(2)}%
+          rPnL {fmtUsd(account.realized_pnl_usd, true, 0)} · Cash {fmtUsd(account.cash_balance_usd)}
         </span>
       </div>
 
       <div className="telemetry-cell">
-        <span className="telemetry-label">Margin & Leverage</span>
+        <span className="telemetry-label">Margin &amp; Drawdown</span>
         <div className="telemetry-value">
           <span className={marginUtilClass}>{account.margin_utilization_pct.toFixed(1)}%</span>
           <span className="telemetry-sub">/{collision.margin_cap_pct.toFixed(0)}% cap</span>
         </div>
         <span className="telemetry-sub">
-          Free {fmtUsd(account.available_margin_usd)} · {account.leverage.toFixed(2)}x
+          Free {fmtUsd(account.available_margin_usd)} · DD {account.current_drawdown_pct.toFixed(2)}%
         </span>
       </div>
 
@@ -93,30 +95,18 @@ export function TelemetryStrip({ snapshot }: TelemetryStripProps) {
       </div>
 
       <div className="telemetry-cell">
-        <span className="telemetry-label">Funding Clock [SIM]</span>
+        <span className="telemetry-label">Funding &amp; Guardrails</span>
         <div className="telemetry-value">
           <span>{fmtCountdown(funding.countdown_seconds)}</span>
-          <span className={`telemetry-sub ${funding.net_projected_funding_usd >= 0 ? 'text-pos' : 'text-neg'}`}>
-            {fmtUsd(funding.net_projected_funding_usd, true, 2)}
-          </span>
-        </div>
-        <span className="telemetry-sub">
-          Settled #{funding.settlement_count} · {fmtUsd(funding.total_funding_settled_usd, true, 2)}
-        </span>
-      </div>
-
-      <div className="telemetry-cell">
-        <span className="telemetry-label">Guardrails & Brake</span>
-        <div className="telemetry-value">
-          <span className={snapshot.policy.crash_brake_active ? 'text-neg' : 'text-pos'}>
-            {snapshot.policy.crash_brake_active ? 'BRAKE ON' : 'NOMINAL'}
+          <span className={`telemetry-sub ${snapshot.policy.crash_brake_active ? 'text-neg' : 'text-pos'}`}>
+            {snapshot.policy.crash_brake_active ? 'BRAKE ON' : `${activeGuardrails} Guard`}
           </span>
           {pendingGuardrails > 0 && (
-            <span className="pill pill-pending">{pendingGuardrails} PENDING</span>
+            <span className="pill pill-pending">{pendingGuardrails}</span>
           )}
         </div>
         <span className="telemetry-sub">
-          {activeGuardrails} active · {collision.warnings.length} warnings
+          Est {fmtUsd(funding.net_projected_funding_usd, true, 0)} · {collision.warnings.length} warns
         </span>
       </div>
     </section>

@@ -10,7 +10,7 @@ from .models import ArbitrationDecision, AuditLogEntry, Guardrail
 
 
 class DatabaseStore:
-    """SQLite persistence layer for CONDUCTOR events, configurations, and simulation runs."""
+    """SQLite persistence layer for NEMESIS events, configurations, and simulation runs."""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)

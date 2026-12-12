@@ -17,6 +17,7 @@ from .models import (
     RiskPolicy,
     RuleCheckResult,
     RuleStatus,
+    SignalAction,
 )
 
 MIN_ORDER_USD = 1000.0
@@ -83,7 +84,10 @@ def _solve_max_feasible_size(
             lo = mid
         else:
             hi = mid
-    # Floor cleanly to $100 increments so displayed fills remain crisp
+    # Snap cleanly to $100 increments without undershooting exact cap boundaries due to float eps
+    snapped = float(int((lo + 1e-3) // 100.0) * 100.0)
+    if snapped > 0.0 and predicate(snapped):
+        return snapped
     return float(int(lo // 100.0) * 100.0)
 
 
@@ -108,20 +112,131 @@ def arbitrate_signal(
     asset = assets[signal.asset]
     caps = compute_effective_caps(policy, assets, guardrails)
     req_n = signal.requested_notional_usd
+    effective_corr = policy.btc_eth_correlation if policy.use_correlation_risk else 0.0
+
+    contributing_positions = [
+        (
+            f"{b.name} · {b.asset} {b.direction.value} ${b.position_size_usd:,.0f} "
+            f"({b.position_size_usd / max(b.risk_limit_usd, 1.0) * 100:.1f}% of ${b.risk_limit_usd:,.0f} cap)"
+        )
+        for b in bots
+        if b.position_size_usd > 0
+    ] + [
+        f"[Unattributed] {m.label} · {m.asset} {m.direction.value} ${m.position_size_usd:,.0f}"
+        for m in manual_positions
+        if m.position_size_usd > 0
+    ]
+
+    # Fast-path deterministic verification for HOLD signals (still passes through NEMESIS)
+    if signal.action == SignalAction.HOLD:
+        signal_age = max(0.0, now_ts - signal.created_at)
+        ttl_remaining = signal.expires_at - now_ts
+        hold_checks = [
+            RuleCheckResult(
+                rule_id="CRASH_BRAKE",
+                label="Crash Brake State",
+                status=RuleStatus.PASS,
+                actual_value="ENGAGED" if policy.crash_brake_active else "NOMINAL",
+                threshold_value="NO NEW RISK",
+                detail="HOLD emits $0 order; permitted regardless of Crash Brake state",
+            ),
+            RuleCheckResult(
+                rule_id="SIGNAL_AGE",
+                label="Signal Age",
+                status=RuleStatus.PASS if signal_age <= policy.max_signal_age_sec else RuleStatus.FAIL,
+                actual_value=f"{signal_age:.2f}s",
+                threshold_value=f"<= {policy.max_signal_age_sec:.1f}s",
+                detail=f"HOLD evaluation age {signal_age:.2f}s",
+            ),
+            RuleCheckResult(
+                rule_id="SIGNAL_EXPIRY",
+                label="Signal Expiry",
+                status=RuleStatus.PASS if ttl_remaining > 0 else RuleStatus.FAIL,
+                actual_value=f"{ttl_remaining:.2f}s TTL",
+                threshold_value="> 0.0s",
+                detail=f"{ttl_remaining:.2f}s TTL",
+            ),
+            RuleCheckResult(
+                rule_id="PRICE_DEVIATION",
+                label="Price Deviation",
+                status=RuleStatus.PASS,
+                actual_value="0.00%",
+                threshold_value=f"<= {policy.max_price_deviation_pct:.2f}%",
+                detail=f"Reference mark ${asset.mark_price:,.2f} (HOLD)",
+            ),
+            RuleCheckResult(
+                rule_id="BOT_POSITION_LIMIT",
+                label="Bot Position Limit",
+                status=RuleStatus.PASS,
+                actual_value=f"${target_bot.position_size_usd:,.0f}",
+                threshold_value=f"<= ${target_bot.risk_limit_usd:,.0f}",
+                detail="No change to bot position ($0 order)",
+            ),
+            RuleCheckResult(
+                rule_id="PORTFOLIO_COLLISION_LIMITS",
+                label="Combined & Correlated Limits",
+                status=RuleStatus.PASS,
+                actual_value="UNCHANGED",
+                threshold_value=f"Corr <= ${caps['correlated_cap_usd']:,.0f}",
+                detail="HOLD generates zero incremental portfolio exposure",
+            ),
+            RuleCheckResult(
+                rule_id="AVAILABLE_MARGIN",
+                label="Available Margin",
+                status=RuleStatus.PASS,
+                actual_value=f"{account.margin_utilization_pct:.1f}%",
+                threshold_value=f"<= {caps['margin_cap_pct']:.1f}%",
+                detail=f"Available margin ${account.available_margin_usd:,.0f} unchanged",
+            ),
+            RuleCheckResult(
+                rule_id="FUNDING_AND_EXECUTION_COST",
+                label="Funding & Execution Cost",
+                status=RuleStatus.PASS,
+                actual_value="0.0 bps",
+                threshold_value="NO FILL",
+                detail="Zero fee and slippage on HOLD",
+            ),
+        ]
+        hold_reason = (
+            f"HOLD acknowledged by NEMESIS: {signal.rule_reason or 'Rule thresholds not met'}. "
+            f"Zero execution; exposure unchanged."
+        )
+        return ArbitrationDecision(
+            decision_id=f"dec_{uuid.uuid4().hex[:10]}",
+            signal=signal,
+            outcome=DecisionOutcome.ALLOW,
+            approved_notional_usd=0.0,
+            fill_price=None,
+            estimated_fee_usd=0.0,
+            estimated_slippage_bps=0.0,
+            estimated_funding_impact_bps=0.0,
+            total_cost_bps=0.0,
+            reason=hold_reason,
+            primary_constraint=signal.rule_reason or "HOLD — no order submitted",
+            arithmetic_summary=(
+                f"HOLD $0: Bot {target_bot.name} ${target_bot.position_size_usd:,.0f} + $0 = "
+                f"${target_bot.position_size_usd:,.0f} (Portfolio Gross ${account.used_margin_usd / max(policy.initial_margin_rate, 0.01):,.0f} unchanged)"
+            ),
+            contributing_positions=contributing_positions,
+            rule_checks=hold_checks,
+            decided_at=now_ts,
+            re_evaluated_from_delay=re_evaluated_from_delay,
+        )
 
     base_metrics = _portfolio_metrics_for_trade(
-        bots, manual_positions, target_bot, signal, 0.0, policy.btc_eth_correlation
+        bots, manual_positions, target_bot, signal, 0.0, effective_corr
     )
     full_metrics = _portfolio_metrics_for_trade(
-        bots, manual_positions, target_bot, signal, req_n, policy.btc_eth_correlation
+        bots, manual_positions, target_bot, signal, req_n, effective_corr
     )
 
     reduces_correlated = full_metrics["correlated"] <= base_metrics["correlated"]
     reduces_gross = full_metrics["gross"] <= base_metrics["gross"]
-    reduces_risk = reduces_correlated and (
-        abs(full_metrics["btc_net"]) <= abs(base_metrics["btc_net"])
+    reduces_risk = (
+        reduces_correlated
+        and abs(full_metrics["btc_net"]) <= abs(base_metrics["btc_net"])
         and abs(full_metrics["eth_net"]) <= abs(base_metrics["eth_net"])
-    )
+    ) or (signal.action == SignalAction.EXIT and reduces_gross and full_metrics["correlated"] <= caps["correlated_cap_usd"])
 
     rule_checks: list[RuleCheckResult] = []
     outcomes: list[DecisionOutcome] = []
@@ -364,7 +479,7 @@ def arbitrate_signal(
 
     def portfolio_compliant(x: float) -> bool:
         m = _portfolio_metrics_for_trade(
-            bots, manual_positions, target_bot, signal, x, policy.btc_eth_correlation
+            bots, manual_positions, target_bot, signal, x, effective_corr
         )
         # Allow trades that strictly reduce an already-breached metric without breaching another
         corr_ok = (m["correlated"] <= corr_cap) or (m["correlated"] <= base_metrics["correlated"])
@@ -452,7 +567,7 @@ def arbitrate_signal(
 
     def margin_compliant(x: float) -> bool:
         m = _portfolio_metrics_for_trade(
-            bots, manual_positions, target_bot, signal, x, policy.btc_eth_correlation
+            bots, manual_positions, target_bot, signal, x, effective_corr
         )
         if m["gross"] <= base_metrics["gross"]:
             return True
@@ -537,7 +652,7 @@ def arbitrate_signal(
     total_cost_bps = round(fee_bps + slippage_bps + funding_impact_bps, 2)
     slippage_cap_bps = caps["slippage_cap_bps"]
 
-    if slippage_bps > slippage_cap_bps * 1.5:
+    if slippage_bps > slippage_cap_bps * 1.5 and not reduces_risk:
         outcomes.append(DecisionOutcome.BLOCK)
         reason_cost = (
             f"Estimated slippage {slippage_bps:.1f} bps exceeds hard cap {slippage_cap_bps * 1.5:.1f} bps "
@@ -671,6 +786,28 @@ def arbitrate_signal(
         )
         est_fee_usd = round(approved_n * (asset.taker_fee_bps / 10000.0), 2)
 
+    approved_metrics = _portfolio_metrics_for_trade(
+        bots, manual_positions, target_bot, signal, approved_n, effective_corr
+    )
+    asset_before = (
+        base_metrics["btc_net"] if signal.asset == "BTC-PERP" else base_metrics["eth_net"]
+    )
+    asset_after = (
+        approved_metrics["btc_net"] if signal.asset == "BTC-PERP" else approved_metrics["eth_net"]
+    )
+    asset_cap = net_btc_cap if signal.asset == "BTC-PERP" else net_eth_cap
+    signed_delta = approved_n if signal.direction == Direction.LONG else -approved_n
+    bot_after_abs = abs(signed_bot + signed_delta)
+    corr_headroom = max(0.0, corr_cap - approved_metrics["correlated"])
+    arithmetic_summary = (
+        f"Bot {target_bot.name}: ${target_bot.position_size_usd:,.0f} {target_bot.direction.value} "
+        f"+ {signal.direction.value} ${req_n:,.0f} (Approved ${approved_n:,.0f}) -> ${bot_after_abs:,.0f} / ${target_bot.risk_limit_usd:,.0f} Bot Cap | "
+        f"{signal.asset} Net: ${asset_before:+,.0f} -> ${asset_after:+,.0f} (Cap ${asset_cap:,.0f}) | "
+        f"Gross: ${base_metrics['gross']:,.0f} -> ${approved_metrics['gross']:,.0f} (Cap ${gross_cap:,.0f}) | "
+        f"Combined (ρ={effective_corr:.2f}): ${base_metrics['correlated']:,.0f} -> ${approved_metrics['correlated']:,.0f} / ${corr_cap:,.0f} "
+        f"(Remaining Headroom ${corr_headroom:,.0f}) => {final_outcome.value}"
+    )
+
     return ArbitrationDecision(
         decision_id=f"dec_{uuid.uuid4().hex[:10]}",
         signal=signal,
@@ -683,6 +820,8 @@ def arbitrate_signal(
         total_cost_bps=round(fee_bps + final_slip_bps + funding_impact_bps, 2),
         reason=reason,
         primary_constraint=primary_constraint,
+        arithmetic_summary=arithmetic_summary,
+        contributing_positions=contributing_positions,
         rule_checks=rule_checks,
         decided_at=now_ts,
         re_evaluated_from_delay=re_evaluated_from_delay,

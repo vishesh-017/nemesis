@@ -10,6 +10,13 @@ class Direction(str, Enum):
     SHORT = "SHORT"
 
 
+class SignalAction(str, Enum):
+    BUY = "BUY"
+    SELL = "SELL"
+    EXIT = "EXIT"
+    HOLD = "HOLD"
+
+
 class BotStatus(str, Enum):
     ACTIVE = "ACTIVE"
     PAUSED = "PAUSED"
@@ -70,6 +77,24 @@ class MarketTickPoint(BaseModel):
     correlated_exposure_usd: float
 
 
+class BotStrategyRules(BaseModel):
+    lookback_ticks: int = Field(default=4, ge=2, le=30)
+    entry_threshold_pct: float = Field(default=0.06, ge=0.01, le=10.0)
+    carry_funding_threshold_bps: float = Field(default=0.80, ge=0.0, le=50.0)
+    take_profit_pct: float = Field(default=1.40, ge=0.1, le=50.0)
+    stop_loss_pct: float = Field(default=1.10, ge=0.1, le=50.0)
+    exit_on_reversal: bool = True
+
+
+class BotStrategyRulesUpdate(BaseModel):
+    lookback_ticks: int | None = Field(default=None, ge=2, le=30)
+    entry_threshold_pct: float | None = Field(default=None, ge=0.01, le=10.0)
+    carry_funding_threshold_bps: float | None = Field(default=None, ge=0.0, le=50.0)
+    take_profit_pct: float | None = Field(default=None, ge=0.1, le=50.0)
+    stop_loss_pct: float | None = Field(default=None, ge=0.1, le=50.0)
+    exit_on_reversal: bool | None = None
+
+
 class BotState(BaseModel):
     bot_id: str
     name: str
@@ -84,16 +109,21 @@ class BotState(BaseModel):
     signal_frequency_sec: int = Field(ge=2, le=120)
     default_order_size_usd: float = Field(ge=1000.0, le=200000.0)
     expected_edge_bps: float = Field(ge=1.0, le=500.0)
+    rules: BotStrategyRules = Field(default_factory=BotStrategyRules)
     unrealized_pnl_usd: float = 0.0
     realized_pnl_usd: float = 0.0
     fees_paid_usd: float = 0.0
     funding_paid_usd: float = 0.0
     individual_utilization_pct: float = 0.0
     last_signal_ts: float = 0.0
+    last_signal_sim_sec: int = 0
+    last_signal_action: SignalAction = SignalAction.HOLD
+    last_signal_reason: str = "Awaiting next simulation clock evaluation"
     signals_allowed: int = 0
     signals_reduced: int = 0
     signals_delayed: int = 0
     signals_blocked: int = 0
+    signals_hold: int = 0
 
 
 class BotConfigUpdate(BaseModel):
@@ -105,6 +135,7 @@ class BotConfigUpdate(BaseModel):
     signal_frequency_sec: int | None = Field(default=None, ge=2, le=120)
     default_order_size_usd: float | None = Field(default=None, ge=1000.0, le=200000.0)
     expected_edge_bps: float | None = Field(default=None, ge=1.0, le=500.0)
+    rules: BotStrategyRulesUpdate | None = None
 
 
 class ManualPosition(BaseModel):
@@ -149,6 +180,7 @@ class RiskPolicy(BaseModel):
     crash_brake_drawdown_trigger_pct: float = 4.5
     crash_brake_vol_trigger_pct: float = 120.0
     btc_eth_correlation: float = 0.82
+    use_correlation_risk: bool = True
     initial_margin_rate: float = 0.10
     maintenance_margin_rate: float = 0.05
 
@@ -166,6 +198,22 @@ class RiskPolicyUpdate(BaseModel):
     crash_brake_drawdown_trigger_pct: float | None = Field(default=None, ge=1.0, le=25.0)
     crash_brake_vol_trigger_pct: float | None = Field(default=None, ge=60.0, le=400.0)
     btc_eth_correlation: float | None = Field(default=None, ge=-0.99, le=0.99)
+    use_correlation_risk: bool | None = None
+
+
+class GuardrailImpactReport(BaseModel):
+    worst_case_scenario_id: str
+    baseline_crash_drawdown_pct: float
+    guarded_crash_drawdown_pct: float
+    drawdown_improvement_pct: float
+    baseline_crash_ending_equity_usd: float
+    guarded_crash_ending_equity_usd: float
+    crash_capital_saved_usd: float
+    baseline_calm_net_pnl_usd: float
+    guarded_calm_net_pnl_usd: float
+    calm_opportunity_cost_usd: float
+    calm_opportunity_cost_pct: float
+    summary_verdict: str
 
 
 class Guardrail(BaseModel):
@@ -180,6 +228,7 @@ class Guardrail(BaseModel):
     proposed_by: str
     rationale: str
     estimated_risk_reduction_pct: float
+    impact_report: GuardrailImpactReport | None = None
     created_at: float
     reviewed_at: float | None = None
     reviewed_by: str | None = None
@@ -211,6 +260,34 @@ class RiskWarning(BaseModel):
     utilization_pct: float
 
 
+class StrategyExposureRow(BaseModel):
+    source_id: str
+    source_name: str
+    attributed: bool
+    asset: Literal["BTC-PERP", "ETH-PERP"]
+    direction: Direction
+    long_usd: float
+    short_usd: float
+    net_usd: float
+    gross_usd: float
+    individual_limit_usd: float | None = None
+    individual_utilization_pct: float | None = None
+    individual_status: Literal["PASS", "BREACH", "UNATTRIBUTED"]
+    share_of_gross_pct: float
+
+
+class CollisionArithmeticItem(BaseModel):
+    metric_id: str
+    label: str
+    formula: str
+    arithmetic_expression: str
+    result_usd: float
+    cap_usd: float
+    headroom_usd: float
+    utilization_pct: float
+    contributing_positions: list[str]
+
+
 class CollisionReport(BaseModel):
     assets: list[AssetExposureSummary]
     strategy_attributed_gross_usd: float
@@ -218,6 +295,7 @@ class CollisionReport(BaseModel):
     total_gross_exposure_usd: float
     gross_cap_usd: float
     gross_cap_utilization_pct: float
+    use_correlation_risk: bool = True
     effective_correlation: float
     correlated_directional_exposure_usd: float
     correlated_cap_usd: float
@@ -226,6 +304,8 @@ class CollisionReport(BaseModel):
     margin_cap_pct: float
     illusion_of_safety_detected: bool
     max_individual_bot_utilization_pct: float
+    strategy_breakdown: list[StrategyExposureRow] = []
+    arithmetic_breakdown: list[CollisionArithmeticItem] = []
     warnings: list[RiskWarning]
 
 
@@ -234,19 +314,22 @@ class IncomingSignal(BaseModel):
     bot_id: str
     bot_name: str
     asset: Literal["BTC-PERP", "ETH-PERP"]
+    action: SignalAction = SignalAction.BUY
     direction: Direction
     requested_notional_usd: float
     reference_price: float
     created_at: float
     expires_at: float
     expected_edge_bps: float
+    rule_reason: str = ""
     source: Literal["AUTO", "MANUAL_PROBE"] = "AUTO"
 
 
 class SignalProbeRequest(BaseModel):
     bot_id: str
+    action: SignalAction | None = None
     direction: Direction
-    requested_notional_usd: float = Field(gt=0.0, le=300000.0)
+    requested_notional_usd: float = Field(ge=0.0, le=300000.0)
     price_offset_pct: float = Field(default=0.0, ge=-15.0, le=15.0)
     signal_age_sec: float = Field(default=0.5, ge=0.0, le=120.0)
     ttl_sec: float = Field(default=20.0, ge=-10.0, le=300.0)
@@ -275,6 +358,8 @@ class ArbitrationDecision(BaseModel):
     total_cost_bps: float
     reason: str
     primary_constraint: str
+    arithmetic_summary: str = ""
+    contributing_positions: list[str] = []
     rule_checks: list[RuleCheckResult]
     decided_at: float
     re_evaluated_from_delay: bool = False
@@ -345,25 +430,36 @@ class PortfolioAccountState(BaseModel):
 
 
 class BlackSwanConfig(BaseModel):
-    crash_depth_pct: float = Field(default=28.0, ge=5.0, le=65.0)
-    volatility_pct: float = Field(default=185.0, ge=60.0, le=380.0)
+    btc_crash_pct: float = Field(default=28.0, ge=0.0, le=75.0)
+    eth_crash_pct: float = Field(default=34.0, ge=0.0, le=80.0)
     crash_speed_steps: int = Field(default=30, ge=5, le=80)
+    volatility_pct: float = Field(default=185.0, ge=40.0, le=380.0)
     funding_shock_bps: float = Field(default=-65.0, ge=-200.0, le=200.0)
-    slippage_shock_bps: float = Field(default=75.0, ge=5.0, le=300.0)
+    slippage_shock_bps: float = Field(default=75.0, ge=0.0, le=300.0)
+    calm_steps: int = Field(default=10, ge=0, le=25)
     btc_eth_correlation: float = Field(default=0.92, ge=0.40, le=0.99)
     seed: int = Field(default=42, ge=1, le=99999)
 
 
 class BlackSwanStepPoint(BaseModel):
     step: int
+    phase: Literal["CALM", "CRASH", "AFTERSHOCK"] = "CRASH"
     btc_price: float
     eth_price: float
+    volatility_pct: float = 52.0
+    funding_rate_8h_bps: float = 1.5
+    slippage_bps: float = 3.5
     unprotected_equity: float
     protected_equity: float
+    baseline_protected_equity: float | None = None
+    unprotected_pnl_usd: float = 0.0
+    protected_pnl_usd: float = 0.0
     unprotected_drawdown_pct: float
     protected_drawdown_pct: float
+    baseline_protected_drawdown_pct: float | None = None
     unprotected_exposure_usd: float
     protected_exposure_usd: float
+    baseline_protected_exposure_usd: float | None = None
     unprotected_liquidated: bool
     protected_crash_brake: bool
     event_note: str | None = None
@@ -372,7 +468,10 @@ class BlackSwanStepPoint(BaseModel):
 class BlackSwanFleetSummary(BaseModel):
     fleet_name: str
     starting_equity_usd: float
+    calm_end_equity_usd: float = 0.0
     ending_equity_usd: float
+    calm_pnl_usd: float = 0.0
+    crash_pnl_usd: float = 0.0
     net_pnl_usd: float
     net_pnl_pct: float
     max_drawdown_pct: float
@@ -383,22 +482,35 @@ class BlackSwanFleetSummary(BaseModel):
     signals_reduced: int
     signals_delayed: int
     signals_blocked: int
+    fills_executed: int = 0
     liquidated: bool
     liquidation_step: int | None = None
+    fees_paid_usd: float = 0.0
+    slippage_cost_usd: float = 0.0
     fees_and_slippage_usd: float
     funding_net_usd: float
+    realized_pnl_usd: float = 0.0
+    unrealized_pnl_usd: float = 0.0
 
 
 class BlackSwanDecisionLog(BaseModel):
     step: int
+    phase: Literal["CALM", "CRASH", "AFTERSHOCK"] = "CRASH"
     bot_name: str
     asset: str
+    action: str = "BUY"
     direction: str
     requested_usd: float
     unprotected_action: str
     unprotected_fill_usd: float
+    unprotected_fill_price: float | None = None
+    unprotected_fee_usd: float = 0.0
+    unprotected_slippage_usd: float = 0.0
     protected_action: str
     protected_fill_usd: float
+    protected_fill_price: float | None = None
+    protected_fee_usd: float = 0.0
+    protected_slippage_usd: float = 0.0
     protected_reason: str
 
 
@@ -408,12 +520,19 @@ class BlackSwanResult(BaseModel):
     config: BlackSwanConfig
     current_step: int
     total_steps: int
+    calm_steps: int = 0
     steps: list[BlackSwanStepPoint]
     unprotected_summary: BlackSwanFleetSummary | None = None
     protected_summary: BlackSwanFleetSummary | None = None
+    baseline_protected_summary: BlackSwanFleetSummary | None = None
+    active_guardrail_titles: list[str] = []
     decision_comparisons: list[BlackSwanDecisionLog] = []
+    profit_sacrificed_calm_usd: float = 0.0
+    losses_avoided_crash_usd: float = 0.0
     capital_saved_usd: float = 0.0
     drawdown_reduction_pct: float = 0.0
+    guardrail_delta_usd: float = 0.0
+    guardrail_drawdown_reduction_pct: float = 0.0
 
 
 class RedTeamConfig(BaseModel):
@@ -434,6 +553,15 @@ class RedTeamConfig(BaseModel):
     max_slippage_bps: float = Field(default=180.0, ge=30.0, le=300.0)
 
 
+class RedTeamFitnessBreakdown(BaseModel):
+    drawdown_component: float
+    margin_strain_component: float
+    funding_bleed_component: float
+    breach_component: float
+    realism_penalty: float
+    realism_notes: list[str] = []
+
+
 class RedTeamCandidate(BaseModel):
     candidate_id: str
     generation: int
@@ -449,6 +577,7 @@ class RedTeamCandidate(BaseModel):
     ending_equity_usd: float
     funding_bleed_usd: float
     breach_count: int
+    fitness_breakdown: RedTeamFitnessBreakdown | None = None
     scenario_path: list[float]  # Equity curve path for top scenarios
 
 
@@ -460,13 +589,28 @@ class RedTeamGenerationStats(BaseModel):
     best_candidate_id: str
 
 
+class RedTeamGenerationDetail(BaseModel):
+    generation: int
+    candidates: list[RedTeamCandidate]
+
+
 class RedTeamResult(BaseModel):
     run_id: str
     status: Literal["IDLE", "RUNNING", "COMPLETED"]
     config: RedTeamConfig
     current_generation: int
     total_generations: int
+    fitness_formula: str = (
+        "Score = (2.2 × MaxDD%) + (0.45 × max(0, PeakMargin% - 35)) "
+        "+ (2.0 × FundingBleed%) + (1.8 × CapBreaches) - RealismPenalty"
+    )
+    realism_constraints: list[str] = [
+        "Vol-to-Crash Floor: min_vol = 60% + 2.2×CrashDepth% + 18×max(0, DropPerStep - 1.2%)",
+        "Liquidity-to-Vol Floor: min_slippage = 5 bps + 0.20×max(0, Vol% - 60%)",
+        "Crash Velocity Cap: DropPerStep > 5.5%/step incurs steep velocity penalty",
+    ]
     generation_history: list[RedTeamGenerationStats]
+    generations_detail: list[RedTeamGenerationDetail] = []
     top_candidates: list[RedTeamCandidate]
     latest_candidates: list[RedTeamCandidate]
     worst_case_scenario: RedTeamCandidate | None = None
@@ -486,9 +630,23 @@ class AuditLogEntry(BaseModel):
     metadata: dict[str, Any] = {}
 
 
+class DemoState(BaseModel):
+    active: bool = False
+    current_step: int = 1
+    completed_steps: list[int] = []
+    funding_probe_decision_id: str | None = None
+    step_note: str = ""
+
+
 class ConductorSnapshot(BaseModel):
     data_mode: str = "SIMULATED ENGINE — NOT LIVE EXCHANGE DATA"
+    market_data_mode: Literal["SIMULATED", "LIVE_DELTA"] = "SIMULATED"
+    feed_status: str = "SIMULATED_WALK"
+    feed_last_updated: float | None = None
+    feed_exchange_source: str = "SIMULATED_LOCAL"
     tick_count: int
+    sim_elapsed_sec: int = 0
+    sim_clock_iso: str = "2026-01-01T00:00:00Z"
     sim_running: bool
     sim_speed: float
     timestamp: float
@@ -506,3 +664,4 @@ class ConductorSnapshot(BaseModel):
     red_team: RedTeamResult
     guardrails: list[Guardrail]
     audit_logs: list[AuditLogEntry]
+    demo: DemoState = Field(default_factory=DemoState)

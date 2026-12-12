@@ -16,7 +16,16 @@ export async function apiRequest<T>(
     let msg = `Request failed (${res.status})`;
     try {
       const parsed = JSON.parse(errText);
-      if (parsed.detail) msg = String(parsed.detail);
+      if (Array.isArray(parsed.detail)) {
+        msg = parsed.detail
+          .map((d: { loc?: unknown[]; msg?: string }) => {
+            const field = Array.isArray(d.loc) ? String(d.loc[d.loc.length - 1] ?? 'field') : 'input';
+            return `${field}: ${d.msg ?? 'invalid value'}`;
+          })
+          .join('; ');
+      } else if (parsed.detail) {
+        msg = String(parsed.detail);
+      }
     } catch {
       if (errText) msg = errText;
     }

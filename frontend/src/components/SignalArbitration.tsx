@@ -1,10 +1,11 @@
-import { useState } from 'react';
-import { Send } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Loader2, Send } from 'lucide-react';
 import type {
   ArbitrationDecision,
   BotState,
   DelayedSignalEntry,
   Direction,
+  SignalAction,
 } from '../types/conductor';
 import { fmtShortTime, fmtUsd } from '../utils/format';
 
@@ -13,15 +14,18 @@ interface SignalArbitrationProps {
   decisions: ArbitrationDecision[];
   delayedQueue: DelayedSignalEntry[];
   compact?: boolean;
+  highlighted?: boolean;
+  pinnedDecisionId?: string | null;
   onSubmitProbe: (probe: {
     bot_id: string;
+    action?: SignalAction;
     direction: Direction;
     requested_notional_usd: number;
     price_offset_pct: number;
     signal_age_sec: number;
     ttl_sec: number;
     expected_edge_bps?: number;
-  }) => Promise<ArbitrationDecision>;
+  }) => Promise<ArbitrationDecision | null>;
 }
 
 function outcomePillClass(outcome: string): string {
@@ -44,10 +48,13 @@ export function SignalArbitration({
   decisions,
   delayedQueue,
   compact = false,
+  highlighted = false,
+  pinnedDecisionId = null,
   onSubmitProbe,
 }: SignalArbitrationProps) {
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(pinnedDecisionId);
   const [botId, setBotId] = useState<string>(bots[0]?.bot_id ?? 'btc_trend_follower');
+  const [action, setAction] = useState<SignalAction>('BUY');
   const [direction, setDirection] = useState<Direction>('LONG');
   const [notional, setNotional] = useState('35000');
   const [priceOffset, setPriceOffset] = useState('0.0');
@@ -56,11 +63,18 @@ export function SignalArbitration({
   const [edgeBps, setEdgeBps] = useState('24');
   const [submitting, setSubmitting] = useState(false);
 
+  useEffect(() => {
+    if (pinnedDecisionId) {
+      setSelectedId(pinnedDecisionId);
+    }
+  }, [pinnedDecisionId]);
+
   const selectedDecision =
     decisions.find((d) => d.decision_id === selectedId) ?? decisions[0] ?? null;
 
   const runProbe = async (overrides?: Partial<{
     bot_id: string;
+    action: SignalAction;
     direction: Direction;
     requested_notional_usd: number;
     price_offset_pct: number;
@@ -70,17 +84,29 @@ export function SignalArbitration({
   }>) => {
     setSubmitting(true);
     try {
+      const chosenAction = overrides?.action ?? action;
+      const chosenDir =
+        overrides?.direction ??
+        (chosenAction === 'BUY'
+          ? 'LONG'
+          : chosenAction === 'SELL'
+            ? 'SHORT'
+            : direction);
       const payload = {
         bot_id: overrides?.bot_id ?? botId,
-        direction: overrides?.direction ?? direction,
-        requested_notional_usd: overrides?.requested_notional_usd ?? (Number(notional) || 15000),
+        action: chosenAction,
+        direction: chosenDir,
+        requested_notional_usd:
+          chosenAction === 'HOLD'
+            ? 0
+            : (overrides?.requested_notional_usd ?? (Number(notional) || 15000)),
         price_offset_pct: overrides?.price_offset_pct ?? (Number(priceOffset) || 0),
         signal_age_sec: overrides?.signal_age_sec ?? (Number(signalAge) || 0.5),
         ttl_sec: overrides?.ttl_sec ?? (Number(ttlSec) || 20),
         expected_edge_bps: overrides?.expected_edge_bps ?? (Number(edgeBps) || 22),
       };
       const dec = await onSubmitProbe(payload);
-      setSelectedId(dec.decision_id);
+      if (dec) setSelectedId(dec.decision_id);
     } finally {
       setSubmitting(false);
     }
@@ -89,7 +115,10 @@ export function SignalArbitration({
   const displayDecisions = compact ? decisions.slice(0, 8) : decisions.slice(0, 20);
 
   return (
-    <section className="panel" aria-label="Signal Arbitration">
+    <section
+      className={`panel ${highlighted ? 'demo-focus-ring' : ''}`}
+      aria-label="Signal Arbitration"
+    >
       <div className="panel-header">
         <div className="panel-title-wrap">
           <span className="panel-title">3. Signal Arbitration Engine</span>
@@ -136,8 +165,9 @@ export function SignalArbitration({
                 onClick={() =>
                   runProbe({
                     bot_id: 'btc_carry_strategy',
+                    action: 'SELL',
                     direction: 'SHORT',
-                    requested_notional_usd: 15000,
+                    requested_notional_usd: 10000,
                     price_offset_pct: 0,
                     signal_age_sec: 0.4,
                     ttl_sec: 20,
@@ -154,6 +184,7 @@ export function SignalArbitration({
                 onClick={() =>
                   runProbe({
                     bot_id: 'btc_trend_follower',
+                    action: 'BUY',
                     direction: 'LONG',
                     requested_notional_usd: 45000,
                     price_offset_pct: 0,
@@ -172,6 +203,7 @@ export function SignalArbitration({
                 onClick={() =>
                   runProbe({
                     bot_id: 'btc_carry_strategy',
+                    action: 'SELL',
                     direction: 'SHORT',
                     requested_notional_usd: 12000,
                     price_offset_pct: 1.75,
@@ -190,6 +222,7 @@ export function SignalArbitration({
                 onClick={() =>
                   runProbe({
                     bot_id: 'btc_dip_buyer',
+                    action: 'BUY',
                     direction: 'LONG',
                     requested_notional_usd: 25000,
                     price_offset_pct: 0,
@@ -201,17 +234,48 @@ export function SignalArbitration({
               >
                 PROBE BLOCK (STALE)
               </button>
+              <button
+                type="button"
+                className="btn btn-xs"
+                disabled={submitting}
+                onClick={() =>
+                  runProbe({
+                    bot_id: 'btc_dip_buyer',
+                    action: 'EXIT',
+                    direction: 'SHORT',
+                    requested_notional_usd: 20000,
+                    price_offset_pct: 0,
+                    signal_age_sec: 0.2,
+                    ttl_sec: 20,
+                    expected_edge_bps: 20,
+                  })
+                }
+              >
+                PROBE EXIT
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs"
+                disabled={submitting}
+                onClick={() =>
+                  runProbe({
+                    bot_id: 'btc_trend_follower',
+                    action: 'HOLD',
+                    direction: 'LONG',
+                    requested_notional_usd: 0,
+                    price_offset_pct: 0,
+                    signal_age_sec: 0.1,
+                    ttl_sec: 20,
+                    expected_edge_bps: 20,
+                  })
+                }
+              >
+                PROBE HOLD
+              </button>
             </div>
           </div>
 
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: '1.4fr 0.8fr 0.9fr 0.8fr 0.7fr 0.7fr 0.7fr auto',
-              gap: '6px',
-              alignItems: 'end',
-            }}
-          >
+          <div className={`probe-grid ${compact ? 'compact' : ''}`}>
             <div>
               <label className="field-label" htmlFor="probe-bot">Bot</label>
               <select
@@ -225,6 +289,25 @@ export function SignalArbitration({
                     {b.name}
                   </option>
                 ))}
+              </select>
+            </div>
+            <div>
+              <label className="field-label" htmlFor="probe-action">Action</label>
+              <select
+                id="probe-action"
+                className="select"
+                value={action}
+                onChange={(e) => {
+                  const nextAct = e.target.value as SignalAction;
+                  setAction(nextAct);
+                  if (nextAct === 'BUY') setDirection('LONG');
+                  if (nextAct === 'SELL') setDirection('SHORT');
+                }}
+              >
+                <option value="BUY">BUY</option>
+                <option value="SELL">SELL</option>
+                <option value="EXIT">EXIT</option>
+                <option value="HOLD">HOLD</option>
               </select>
             </div>
             <div>
@@ -300,8 +383,8 @@ export function SignalArbitration({
               disabled={submitting}
               onClick={() => runProbe()}
             >
-              <Send size={12} />
-              SUBMIT
+              {submitting ? <Loader2 size={12} className="spin" /> : <Send size={12} />}
+              {submitting ? 'EVALUATING...' : 'SUBMIT'}
             </button>
           </div>
         </div>
@@ -371,9 +454,14 @@ export function SignalArbitration({
                           </div>
                         </td>
                         <td>
-                          <span className={`pill ${d.signal.direction === 'LONG' ? 'pill-long' : 'pill-short'}`}>
-                            {d.signal.direction}
-                          </span>
+                          <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+                            <span className="pill pill-info">{d.signal.action}</span>
+                            {d.signal.action !== 'HOLD' && (
+                              <span className={`pill ${d.signal.direction === 'LONG' ? 'pill-long' : 'pill-short'}`}>
+                                {d.signal.direction}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="num-right">
                           {fmtUsd(d.signal.requested_notional_usd)} →{' '}
@@ -436,11 +524,45 @@ export function SignalArbitration({
                   padding: '6px 8px',
                   background: 'var(--bg-elevated)',
                   border: '1px solid var(--border-subtle)',
-                  marginBottom: '8px',
+                  marginBottom: '6px',
                 }}
               >
                 {selectedDecision.reason}
               </div>
+
+              {selectedDecision.arithmetic_summary && (
+                <div
+                  className="mono"
+                  style={{
+                    fontSize: '10.5px',
+                    padding: '6px 8px',
+                    background: '#080a0f',
+                    border: '1px solid var(--border-subtle)',
+                    color: '#93c5fd',
+                    marginBottom: '6px',
+                  }}
+                >
+                  <strong>Arithmetic:</strong> {selectedDecision.arithmetic_summary}
+                </div>
+              )}
+
+              {selectedDecision.contributing_positions.length > 0 && (
+                <div style={{ marginBottom: '8px' }}>
+                  <div className="field-label" style={{ marginBottom: '3px' }}>
+                    Contributing Positions at Decision Time
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
+                    {selectedDecision.contributing_positions.map((posText, idx) => (
+                      <span
+                        key={idx}
+                        className={`pill ${posText.startsWith('[Unattributed]') ? 'pill-warn' : ''}`}
+                      >
+                        {posText}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="table-wrap">
                 <table className="term-table">

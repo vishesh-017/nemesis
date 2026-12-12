@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: nemesis-control-tower
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: NEMESIS_DB_PATH
+        value: /app/backend/data/nemesis.db

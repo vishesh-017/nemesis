@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, Plus, Trash2 } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight, Loader2, Plus, SlidersHorizontal, Trash2 } from 'lucide-react';
 import {
   Bar,
   BarChart,
   CartesianGrid,
   Legend,
+  ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -17,6 +18,7 @@ import type {
   RiskPolicy,
 } from '../types/conductor';
 import { fmtUsd } from '../utils/format';
+import { CollisionNetworkGraph } from './CollisionNetworkGraph';
 
 interface CollisionEngineProps {
   collision: CollisionReport;
@@ -24,6 +26,7 @@ interface CollisionEngineProps {
   policy: RiskPolicy;
   compact?: boolean;
   showExtendedControls?: boolean;
+  onOpenFullView?: () => void;
   onAddManual: (req: {
     label: string;
     asset: 'BTC-PERP' | 'ETH-PERP';
@@ -82,6 +85,7 @@ export function CollisionEngine({
   policy,
   compact = false,
   showExtendedControls = false,
+  onOpenFullView,
   onAddManual,
   onUpdateManual,
   onDeleteManual,
@@ -98,6 +102,10 @@ export function CollisionEngine({
   const [ethCapInput, setEthCapInput] = useState(String(policy.max_net_eth_exposure_usd));
   const [corrCoeffInput, setCorrCoeffInput] = useState(String(policy.btc_eth_correlation));
   const [marginCapInput, setMarginCapInput] = useState(String(policy.max_margin_utilization_pct));
+  const [showCapsPanel, setShowCapsPanel] = useState(showExtendedControls);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [submittingPolicy, setSubmittingPolicy] = useState(false);
+  const [addingManual, setAddingManual] = useState(false);
 
   useEffect(() => {
     setCorrCapInput(String(policy.max_correlated_directional_usd));
@@ -124,22 +132,58 @@ export function CollisionEngine({
   }));
 
   return (
-    <section className="panel" aria-label="Collision Engine">
+    <section
+      className={`panel ${collision.illusion_of_safety_detected ? 'demo-focus-ring' : ''}`}
+      aria-label="Collision Engine"
+    >
       <div className="panel-header">
         <div className="panel-title-wrap">
           <span className="panel-title">2. Collision Engine</span>
           <span className="panel-subtitle">
-            Asset &amp; directional aggregation · correlated risk · strategy vs unattributed
+            Asset &amp; directional aggregation · correlation assumptions · attributed vs unattributed
           </span>
         </div>
-        {collision.illusion_of_safety_detected ? (
-          <span className="pill pill-warn">
-            ILLUSION OF SAFETY DETECTED (MAX BOT {collision.max_individual_bot_utilization_pct.toFixed(0)}% vs CORR{' '}
-            {collision.correlated_cap_utilization_pct.toFixed(0)}%)
-          </span>
-        ) : (
-          <span className="pill pill-allow">EXPOSURE ALIGNED</span>
-        )}
+        <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className={`btn btn-xs ${policy.use_correlation_risk ? 'btn-primary' : ''}`}
+            onClick={() =>
+              onUpdatePolicy({ use_correlation_risk: !policy.use_correlation_risk })
+            }
+            title="Toggle cross-asset BTC/ETH correlation risk assumption"
+          >
+            {policy.use_correlation_risk
+              ? `CORR RISK: ON (ρ=${policy.btc_eth_correlation.toFixed(2)})`
+              : 'CORR RISK: OFF (INDEPENDENT)'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-xs"
+            onClick={() => setShowCapsPanel((v) => !v)}
+          >
+            <SlidersHorizontal size={11} />
+            CAPS
+          </button>
+          {compact && onOpenFullView && (
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              onClick={onOpenFullView}
+              title="Open full-width exposure network graph, arithmetic breakdown & caps"
+            >
+              NETWORK GRAPH
+              <ArrowUpRight size={11} />
+            </button>
+          )}
+          {collision.illusion_of_safety_detected ? (
+            <span className="pill pill-warn">
+              ILLUSION OF SAFETY (BOT {collision.max_individual_bot_utilization_pct.toFixed(0)}% vs SHARED{' '}
+              {collision.correlated_cap_utilization_pct.toFixed(0)}%)
+            </span>
+          ) : (
+            <span className="pill pill-allow">EXPOSURE ALIGNED</span>
+          )}
+        </div>
       </div>
 
       <div className="panel-body">
@@ -155,8 +199,8 @@ export function CollisionEngine({
           </div>
         )}
 
-        <div className="grid-2">
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '9px' }}>
+        <div className={compact ? '' : 'grid-2'}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '11px' }}>
             <MeterRow
               label="Correlated Directional Cluster"
               actualText={fmtUsd(collision.correlated_directional_exposure_usd)}
@@ -186,37 +230,47 @@ export function CollisionEngine({
             />
           </div>
 
-          <div style={{ height: '225px', width: '100%', minWidth: 0 }}>
-            <div className="field-label" style={{ marginBottom: '4px' }}>
-              Strategy-Attributed vs Unattributed Manual Exposure (USD)
+          {!compact && (
+            <div style={{ height: '245px', width: '100%', minWidth: 0 }}>
+              <div className="field-label" style={{ marginBottom: '4px' }}>
+                Strategy-Attributed vs Unattributed Manual Exposure (USD)
+              </div>
+              <ResponsiveContainer width="100%" height="90%">
+                <BarChart data={chartData} margin={{ top: 6, right: 10, left: 10, bottom: 10 }}>
+                  <CartesianGrid stroke="#1c212c" strokeDasharray="3 3" />
+                  <XAxis dataKey="asset" stroke="#94a3b8" fontSize={11} height={26} />
+                  <YAxis
+                    stroke="#7e8fa8"
+                    fontSize={10.5}
+                    width={56}
+                    tickFormatter={(v: number) => `$${(v / 1000).toFixed(0)}k`}
+                    label={{
+                      value: 'Exposure ($)',
+                      angle: -90,
+                      position: 'insideLeft',
+                      fill: '#7e8fa8',
+                      fontSize: 9.5,
+                    }}
+                  />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: '#0c0e13',
+                      borderColor: '#2c3445',
+                      fontSize: '11px',
+                      fontFamily: 'JetBrains Mono, monospace',
+                    }}
+                    formatter={(value: number) => fmtUsd(value, true)}
+                  />
+                  <ReferenceLine y={0} stroke="#3d485f" />
+                  <Legend verticalAlign="top" height={34} wrapperStyle={{ fontSize: '10.5px' }} />
+                  <Bar dataKey="Strategy Long" stackId="a" fill="#10b981" />
+                  <Bar dataKey="Manual Long (Unattrib.)" stackId="a" fill="#f59e0b" />
+                  <Bar dataKey="Strategy Short" stackId="a" fill="#ef4444" />
+                  <Bar dataKey="Manual Short (Unattrib.)" stackId="a" fill="#fb7185" />
+                </BarChart>
+              </ResponsiveContainer>
             </div>
-            <ResponsiveContainer width="100%" height="90%">
-              <BarChart data={chartData} margin={{ top: 4, right: 8, left: 6, bottom: 10 }}>
-                <CartesianGrid stroke="#1c212c" strokeDasharray="3 3" />
-                <XAxis dataKey="asset" stroke="#94a3b8" fontSize={11} height={26} />
-                <YAxis
-                  stroke="#64748b"
-                  fontSize={10.5}
-                  width={48}
-                  tickFormatter={(v: number) => `$${(v / 1000).toFixed(0)}k`}
-                />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: '#0c0e13',
-                    borderColor: '#2c3445',
-                    fontSize: '11px',
-                    fontFamily: 'JetBrains Mono, monospace',
-                  }}
-                  formatter={(value: number) => fmtUsd(value, true)}
-                />
-                <Legend verticalAlign="top" height={34} wrapperStyle={{ fontSize: '10.5px' }} />
-                <Bar dataKey="Strategy Long" stackId="a" fill="#10b981" />
-                <Bar dataKey="Manual Long (Unattrib.)" stackId="a" fill="#f59e0b" />
-                <Bar dataKey="Strategy Short" stackId="a" fill="#ef4444" />
-                <Bar dataKey="Manual Short (Unattrib.)" stackId="a" fill="#fb7185" />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
+          )}
         </div>
 
         {/* Asset Exposure Breakdown Table */}
@@ -285,6 +339,121 @@ export function CollisionEngine({
             </table>
           )}
         </div>
+
+        {!compact && <CollisionNetworkGraph collision={collision} />}
+
+        {/* Individual Limits vs Shared Cap Proof & Explicit Arithmetic */}
+        {!compact && (
+          <div className="grid-2">
+            <div>
+              <div className="field-label" style={{ marginBottom: '5px' }}>
+                Strategy &amp; Unattributed Exposure vs. Individual Limits (Pass Individually, Collide Together)
+              </div>
+              <div className="table-wrap">
+                <table className="term-table">
+                  <thead>
+                    <tr>
+                      <th>Source</th>
+                      <th>Asset</th>
+                      <th>Dir</th>
+                      <th className="num-right">Net ($)</th>
+                      <th className="num-right">Gross ($)</th>
+                      <th className="num-right">Indiv. Limit</th>
+                      <th>Indiv. Check</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {collision.strategy_breakdown.map((row) => (
+                      <tr key={row.source_id}>
+                        <td>
+                          <div style={{ fontWeight: 500 }}>{row.source_name}</div>
+                          <div className="mono text-muted" style={{ fontSize: '10px' }}>
+                            {row.attributed ? 'Attributed Bot' : 'Unattributed Manual'} · {row.share_of_gross_pct.toFixed(1)}% share
+                          </div>
+                        </td>
+                        <td className="mono">{row.asset}</td>
+                        <td>
+                          <span className={`pill ${row.direction === 'LONG' ? 'pill-long' : 'pill-short'}`}>
+                            {row.direction}
+                          </span>
+                        </td>
+                        <td className={`num-right ${row.net_usd >= 0 ? 'text-pos' : 'text-neg'}`}>
+                          {fmtUsd(row.net_usd, true)}
+                        </td>
+                        <td className="num-right">{fmtUsd(row.gross_usd)}</td>
+                        <td className="num-right">
+                          {row.individual_limit_usd !== null
+                            ? `${fmtUsd(row.individual_limit_usd)} (${row.individual_utilization_pct?.toFixed(1)}%)`
+                            : 'NO BOT CAP'}
+                        </td>
+                        <td>
+                          <span
+                            className={`pill ${
+                              row.individual_status === 'PASS'
+                                ? 'pill-pass'
+                                : row.individual_status === 'BREACH'
+                                  ? 'pill-fail'
+                                  : 'pill-warn'
+                            }`}
+                          >
+                            {row.individual_status}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div>
+              <div className="field-label" style={{ marginBottom: '5px' }}>
+                Exposure Aggregation Arithmetic &amp; Headroom
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '7px' }}>
+                {collision.arithmetic_breakdown.map((item) => (
+                  <div
+                    key={item.metric_id}
+                    style={{
+                      background: 'var(--bg-elevated)',
+                      border: '1px solid var(--border-subtle)',
+                      padding: '8px 10px',
+                      borderRadius: '2px',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        marginBottom: '3px',
+                      }}
+                    >
+                      <strong style={{ fontSize: '11.5px' }}>{item.label}</strong>
+                      <span
+                        className={`pill ${
+                          item.utilization_pct >= 95
+                            ? 'pill-fail'
+                            : item.utilization_pct >= 75
+                              ? 'pill-warn'
+                              : 'pill-pass'
+                        }`}
+                      >
+                        {item.utilization_pct.toFixed(1)}% · Free {fmtUsd(item.headroom_usd)}
+                      </span>
+                    </div>
+                    <div className="mono text-muted" style={{ fontSize: '10px' }}>
+                      Formula: {item.formula}
+                    </div>
+                    <div className="mono" style={{ fontSize: '11px', marginTop: '3px', color: '#e2e8f0' }}>
+                      {item.arithmetic_expression}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Active Risk Warnings with Quantitative Explanations */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
@@ -382,14 +551,13 @@ export function CollisionEngine({
             </div>
           )}
 
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: '1.5fr 1fr 0.9fr 1fr auto',
-              gap: '6px',
-              alignItems: 'end',
-            }}
-          >
+          {localError && (
+            <div className="alert-box critical" style={{ marginBottom: '8px', fontSize: '11px', color: '#fca5a5' }}>
+              {localError}
+            </div>
+          )}
+
+          <div className="manual-add-grid">
             <div>
               <label className="field-label" htmlFor="manual-label-input">Manual Desk Label</label>
               <input
@@ -438,25 +606,37 @@ export function CollisionEngine({
             <button
               type="button"
               className="btn btn-primary"
-              onClick={() =>
-                onAddManual({
-                  label: newLabel.trim() || 'Manual Position',
-                  asset: newAsset,
-                  direction: newDir,
-                  position_size_usd: Math.max(1000, Number(newSize) || 10000),
-                })
-              }
+              disabled={addingManual}
+              onClick={async () => {
+                const amt = Number(newSize);
+                if (!Number.isFinite(amt) || amt < 1000) {
+                  setLocalError('Manual position notional must be at least $1,000.');
+                  return;
+                }
+                setLocalError(null);
+                setAddingManual(true);
+                try {
+                  await onAddManual({
+                    label: newLabel.trim() || 'Manual Position',
+                    asset: newAsset,
+                    direction: newDir,
+                    position_size_usd: amt,
+                  });
+                } finally {
+                  setAddingManual(false);
+                }
+              }}
             >
-              <Plus size={12} />
+              {addingManual ? <Loader2 size={12} className="spin" /> : <Plus size={12} />}
               ADD MANUAL
             </button>
           </div>
         </div>
 
-        {showExtendedControls && (
+        {(showExtendedControls || showCapsPanel) && (
           <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: '10px' }}>
             <div className="field-label" style={{ marginBottom: '6px' }}>
-              Portfolio Risk Caps &amp; Correlation Parameters
+              Configurable Portfolio Exposure Caps &amp; Correlation Assumption
             </div>
             <div
               style={{
@@ -539,17 +719,30 @@ export function CollisionEngine({
               <button
                 type="button"
                 className="btn btn-allow"
-                onClick={() =>
-                  onUpdatePolicy({
-                    max_correlated_directional_usd: Number(corrCapInput),
-                    max_gross_exposure_usd: Number(grossCapInput),
-                    max_net_btc_exposure_usd: Number(btcCapInput),
-                    max_net_eth_exposure_usd: Number(ethCapInput),
-                    btc_eth_correlation: Number(corrCoeffInput),
-                    max_margin_utilization_pct: Number(marginCapInput),
-                  })
-                }
+                disabled={submittingPolicy}
+                onClick={async () => {
+                  const vals = [corrCapInput, grossCapInput, btcCapInput, ethCapInput, corrCoeffInput, marginCapInput].map(Number);
+                  if (vals.some((v) => !Number.isFinite(v))) {
+                    setLocalError('All policy cap fields must be valid numbers.');
+                    return;
+                  }
+                  setLocalError(null);
+                  setSubmittingPolicy(true);
+                  try {
+                    await onUpdatePolicy({
+                      max_correlated_directional_usd: Number(corrCapInput),
+                      max_gross_exposure_usd: Number(grossCapInput),
+                      max_net_btc_exposure_usd: Number(btcCapInput),
+                      max_net_eth_exposure_usd: Number(ethCapInput),
+                      btc_eth_correlation: Number(corrCoeffInput),
+                      max_margin_utilization_pct: Number(marginCapInput),
+                    });
+                  } finally {
+                    setSubmittingPolicy(false);
+                  }
+                }}
               >
+                {submittingPolicy && <Loader2 size={12} className="spin" />}
                 SAVE POLICY
               </button>
             </div>

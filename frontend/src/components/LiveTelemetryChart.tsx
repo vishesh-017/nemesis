@@ -41,7 +41,7 @@ export function LiveTelemetryChart({
         <div className="panel-title-wrap">
           <span className="panel-title">Live Portfolio &amp; Exposure Telemetry</span>
           <span className="panel-subtitle">
-            Real-time simulated equity, correlated exposure (cap {fmtUsd(correlatedCapUsd)}), and mark path
+            Real-time portfolio equity, correlated exposure (cap {fmtUsd(correlatedCapUsd)}), and mark path
           </span>
         </div>
         <span className="pill">{history.length} TICKS</span>
@@ -62,10 +62,19 @@ export function LiveTelemetryChart({
                   tickFormatter={(v: number) => `T${v}`}
                 />
                 <YAxis
-                  stroke="#64748b"
+                  stroke="#7e8fa8"
                   fontSize={10.5}
+                  width={56}
                   domain={['auto', 'auto']}
                   tickFormatter={(v: number) => `$${(v / 1000).toFixed(0)}k`}
+                  label={{
+                    value: 'USD',
+                    angle: -90,
+                    position: 'insideLeft',
+                    offset: 4,
+                    fill: '#7e8fa8',
+                    fontSize: 10,
+                  }}
                 />
                 <Tooltip
                   contentStyle={{
@@ -115,7 +124,7 @@ export function LiveTelemetryChart({
 
           <div style={{ height: '205px', minWidth: 0 }}>
             <div className="field-label">
-              Simulated BTC-PERP &amp; ETH-PERP Mark Prices
+              BTC-PERP &amp; ETH-PERP Mark Prices
             </div>
             <ResponsiveContainer width="100%" height="90%">
               <LineChart data={history} margin={{ top: 6, right: 12, left: 8, bottom: 0 }}>
@@ -128,20 +137,34 @@ export function LiveTelemetryChart({
                 />
                 <YAxis
                   yAxisId="btc"
-                  stroke="#64748b"
+                  stroke="#f59e0b"
                   fontSize={10.5}
-                  width={58}
+                  width={62}
                   domain={['auto', 'auto']}
                   tickFormatter={formatBtcAxis}
+                  label={{
+                    value: 'BTC $',
+                    angle: -90,
+                    position: 'insideLeft',
+                    fill: '#f59e0b',
+                    fontSize: 9.5,
+                  }}
                 />
                 <YAxis
                   yAxisId="eth"
                   orientation="right"
-                  stroke="#64748b"
+                  stroke="#60a5fa"
                   fontSize={10.5}
-                  width={52}
+                  width={56}
                   domain={['auto', 'auto']}
                   tickFormatter={formatEthAxis}
+                  label={{
+                    value: 'ETH $',
+                    angle: 90,
+                    position: 'insideRight',
+                    fill: '#60a5fa',
+                    fontSize: 9.5,
+                  }}
                 />
                 <Tooltip
                   contentStyle={{

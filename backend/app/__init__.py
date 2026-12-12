@@ -1,1 +1,1 @@
-"""CONDUCTOR backend package."""
+"""NEMESIS backend package."""

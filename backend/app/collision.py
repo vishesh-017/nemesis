@@ -6,6 +6,7 @@ from .models import (
     AssetExposureSummary,
     AssetState,
     BotState,
+    CollisionArithmeticItem,
     CollisionReport,
     Direction,
     Guardrail,
@@ -15,6 +16,7 @@ from .models import (
     PortfolioAccountState,
     RiskPolicy,
     RiskWarning,
+    StrategyExposureRow,
 )
 
 
@@ -61,6 +63,11 @@ def compute_effective_caps(
     }
 
 
+def _signed_term(label: str, signed_usd: float) -> str:
+    sign = "+" if signed_usd >= 0 else "-"
+    return f"{sign}${abs(signed_usd):,.0f} ({label})"
+
+
 def compute_collision_report(
     bots: list[BotState],
     manual_positions: list[ManualPosition],
@@ -76,6 +83,8 @@ def compute_collision_report(
     strategy_gross = 0.0
     manual_gross = 0.0
     net_by_asset: dict[str, float] = {}
+    asset_terms: dict[str, list[str]] = {"BTC-PERP": [], "ETH-PERP": []}
+    asset_contributors: dict[str, list[str]] = {"BTC-PERP": [], "ETH-PERP": []}
 
     for sym in asset_symbols:
         strat_long = sum(
@@ -112,11 +121,19 @@ def compute_collision_report(
             caps["net_btc_cap_usd"] if sym == "BTC-PERP" else caps["net_eth_cap_usd"]
         )
         util_pct = (abs(net_exp) / max(net_cap, 1.0)) * 100.0
-        contributing = [
-            f"{b.name} ({b.direction.value} ${b.position_size_usd:,.0f})"
-            for b in bots
-            if b.asset == sym and b.position_size_usd > 0
-        ]
+
+        contributing: list[str] = []
+        for b in bots:
+            if b.asset == sym and b.position_size_usd > 0:
+                signed = b.position_size_usd if b.direction == Direction.LONG else -b.position_size_usd
+                asset_terms[sym].append(_signed_term(b.name, signed))
+                contributing.append(f"{b.name} ({b.direction.value} ${b.position_size_usd:,.0f})")
+        for m in manual_positions:
+            if m.asset == sym and m.position_size_usd > 0:
+                signed = m.position_size_usd if m.direction == Direction.LONG else -m.position_size_usd
+                asset_terms[sym].append(_signed_term(f"Manual: {m.label}", signed))
+                contributing.append(f"[Unattributed] {m.label} ({m.direction.value} ${m.position_size_usd:,.0f})")
+        asset_contributors[sym] = contributing
 
         summaries.append(
             AssetExposureSummary(
@@ -139,15 +156,149 @@ def compute_collision_report(
     gross_cap = caps["gross_cap_usd"]
     gross_util_pct = (total_gross / max(gross_cap, 1.0)) * 100.0
 
-    corr = policy.btc_eth_correlation
+    # Strategy & Unattributed breakdown rows
+    strategy_rows: list[StrategyExposureRow] = []
+    for b in bots:
+        long_u = b.position_size_usd if b.direction == Direction.LONG else 0.0
+        short_u = b.position_size_usd if b.direction == Direction.SHORT else 0.0
+        net_u = long_u - short_u
+        util_u = (b.position_size_usd / max(b.risk_limit_usd, 1.0)) * 100.0
+        strategy_rows.append(
+            StrategyExposureRow(
+                source_id=b.bot_id,
+                source_name=b.name,
+                attributed=True,
+                asset=b.asset,
+                direction=b.direction,
+                long_usd=round(long_u, 2),
+                short_usd=round(short_u, 2),
+                net_usd=round(net_u, 2),
+                gross_usd=round(b.position_size_usd, 2),
+                individual_limit_usd=round(b.risk_limit_usd, 2),
+                individual_utilization_pct=round(util_u, 2),
+                individual_status="BREACH" if b.position_size_usd > b.risk_limit_usd else "PASS",
+                share_of_gross_pct=round((b.position_size_usd / max(total_gross, 1.0)) * 100.0, 2),
+            )
+        )
+    for m in manual_positions:
+        long_u = m.position_size_usd if m.direction == Direction.LONG else 0.0
+        short_u = m.position_size_usd if m.direction == Direction.SHORT else 0.0
+        net_u = long_u - short_u
+        strategy_rows.append(
+            StrategyExposureRow(
+                source_id=m.position_id,
+                source_name=m.label,
+                attributed=False,
+                asset=m.asset,
+                direction=m.direction,
+                long_usd=round(long_u, 2),
+                short_usd=round(short_u, 2),
+                net_usd=round(net_u, 2),
+                gross_usd=round(m.position_size_usd, 2),
+                individual_limit_usd=None,
+                individual_utilization_pct=None,
+                individual_status="UNATTRIBUTED",
+                share_of_gross_pct=round((m.position_size_usd / max(total_gross, 1.0)) * 100.0, 2),
+            )
+        )
+
+    corr = policy.btc_eth_correlation if policy.use_correlation_risk else 0.0
     btc_net = net_by_asset["BTC-PERP"]
     eth_net = net_by_asset["ETH-PERP"]
-    correlated_exp = max(
-        abs(btc_net + corr * eth_net),
-        abs(eth_net + corr * btc_net),
-    )
+    btc_eq_cluster = abs(btc_net + corr * eth_net)
+    eth_eq_cluster = abs(eth_net + corr * btc_net)
+    correlated_exp = max(btc_eq_cluster, eth_eq_cluster)
     corr_cap = caps["correlated_cap_usd"]
     corr_util_pct = (correlated_exp / max(corr_cap, 1.0)) * 100.0
+
+    # Build step-by-step arithmetic proof items
+    all_contributors = asset_contributors["BTC-PERP"] + asset_contributors["ETH-PERP"]
+    btc_summary = summaries[0]
+    eth_summary = summaries[1]
+    btc_expr = " ".join(asset_terms["BTC-PERP"]).lstrip("+") or "$0"
+    eth_expr = " ".join(asset_terms["ETH-PERP"]).lstrip("+") or "$0"
+
+    if policy.use_correlation_risk:
+        if btc_eq_cluster >= eth_eq_cluster:
+            corr_expr = (
+                f"|BTC Net (${btc_net:+,.0f}) + ({corr:.2f} × ETH Net ${eth_net:+,.0f})| "
+                f"= |${btc_net:+,.0f} + ${corr * eth_net:+,.0f}| = ${correlated_exp:,.0f}"
+            )
+        else:
+            corr_expr = (
+                f"|ETH Net (${eth_net:+,.0f}) + ({corr:.2f} × BTC Net ${btc_net:+,.0f})| "
+                f"= |${eth_net:+,.0f} + ${corr * btc_net:+,.0f}| = ${correlated_exp:,.0f}"
+            )
+        corr_formula = "max(|BTC_net + ρ × ETH_net|, |ETH_net + ρ × BTC_net|)"
+    else:
+        corr_expr = (
+            f"max(|BTC Net ${btc_net:+,.0f}|, |ETH Net ${eth_net:+,.0f}|) "
+            f"= ${correlated_exp:,.0f} (Correlation Disabled, ρ = 0.00)"
+        )
+        corr_formula = "max(|BTC_net|, |ETH_net|) [Independent Assets]"
+
+    gross_terms = [
+        f"${b.position_size_usd:,.0f} ({b.name})" for b in bots if b.position_size_usd > 0
+    ] + [
+        f"${m.position_size_usd:,.0f} (Manual: {m.label})"
+        for m in manual_positions
+        if m.position_size_usd > 0
+    ]
+    gross_expr = (
+        (" + ".join(gross_terms) if gross_terms else "$0")
+        + f" = ${total_gross:,.0f} (Attributed ${strategy_gross:,.0f} + Manual ${manual_gross:,.0f})"
+    )
+
+    arithmetic_breakdown = [
+        CollisionArithmeticItem(
+            metric_id="btc_net",
+            label="BTC-PERP Net Exposure",
+            formula="Σ(BTC Longs) - Σ(BTC Shorts)",
+            arithmetic_expression=f"{btc_expr} = ${btc_net:+,.0f}",
+            result_usd=round(abs(btc_net), 2),
+            cap_usd=btc_summary.net_cap_usd,
+            headroom_usd=round(max(0.0, btc_summary.net_cap_usd - abs(btc_net)), 2),
+            utilization_pct=btc_summary.net_cap_utilization_pct,
+            contributing_positions=asset_contributors["BTC-PERP"],
+        ),
+        CollisionArithmeticItem(
+            metric_id="eth_net",
+            label="ETH-PERP Net Exposure",
+            formula="Σ(ETH Longs) - Σ(ETH Shorts)",
+            arithmetic_expression=f"{eth_expr} = ${eth_net:+,.0f}",
+            result_usd=round(abs(eth_net), 2),
+            cap_usd=eth_summary.net_cap_usd,
+            headroom_usd=round(max(0.0, eth_summary.net_cap_usd - abs(eth_net)), 2),
+            utilization_pct=eth_summary.net_cap_utilization_pct,
+            contributing_positions=asset_contributors["ETH-PERP"],
+        ),
+        CollisionArithmeticItem(
+            metric_id="total_gross",
+            label="Portfolio Gross Exposure",
+            formula="Σ|Bot Positions| + Σ|Manual Positions|",
+            arithmetic_expression=gross_expr,
+            result_usd=round(total_gross, 2),
+            cap_usd=round(gross_cap, 2),
+            headroom_usd=round(max(0.0, gross_cap - total_gross), 2),
+            utilization_pct=round(gross_util_pct, 2),
+            contributing_positions=all_contributors,
+        ),
+        CollisionArithmeticItem(
+            metric_id="combined_risk",
+            label=(
+                f"Combined Correlated Risk (ρ={corr:.2f})"
+                if policy.use_correlation_risk
+                else "Combined Independent Directional Risk (ρ=0.00)"
+            ),
+            formula=corr_formula,
+            arithmetic_expression=corr_expr,
+            result_usd=round(correlated_exp, 2),
+            cap_usd=round(corr_cap, 2),
+            headroom_usd=round(max(0.0, corr_cap - correlated_exp), 2),
+            utilization_pct=round(corr_util_pct, 2),
+            contributing_positions=all_contributors,
+        ),
+    ]
 
     max_bot_util = max(
         ((b.position_size_usd / max(b.risk_limit_usd, 1.0)) * 100.0 for b in bots),
@@ -290,6 +441,7 @@ def compute_collision_report(
         total_gross_exposure_usd=round(total_gross, 2),
         gross_cap_usd=round(gross_cap, 2),
         gross_cap_utilization_pct=round(gross_util_pct, 2),
+        use_correlation_risk=policy.use_correlation_risk,
         effective_correlation=round(corr, 3),
         correlated_directional_exposure_usd=round(correlated_exp, 2),
         correlated_cap_usd=round(corr_cap, 2),
@@ -298,5 +450,7 @@ def compute_collision_report(
         margin_cap_pct=round(margin_cap, 2),
         illusion_of_safety_detected=illusion_detected,
         max_individual_bot_utilization_pct=round(max_bot_util, 2),
+        strategy_breakdown=strategy_rows,
+        arithmetic_breakdown=arithmetic_breakdown,
         warnings=warnings,
     )

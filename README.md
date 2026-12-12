@@ -1,6 +1,6 @@
 <div align="center">
 
-# CONDUCTOR
+# NEMESIS
 
 ### *"Your bots may be independent. Their risk isn't."*
 
@@ -11,9 +11,9 @@
 [![React](https://img.shields.io/badge/React-19-61DAFB?style=for-the-badge&logo=react&logoColor=0B0F17)](https://react.dev/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![SQLite WAL](https://img.shields.io/badge/SQLite-WAL_Mode-003B57?style=for-the-badge&logo=sqlite&logoColor=white)](https://www.sqlite.org/wal.html)
-[![Tests](https://img.shields.io/badge/Pytest-8%2F8_Passing-10B981?style=for-the-badge&logo=pytest&logoColor=white)](./backend/tests/test_conductor.py)
+[![Tests](https://img.shields.io/badge/Pytest-16%2F16_Passing-10B981?style=for-the-badge&logo=pytest&logoColor=white)](./backend/tests/test_conductor.py)
 
-[Overview](#-why-conductor-the-illusion-of-safety) · [Architecture](#-system-architecture) · [8-Rule Arbitration](#-8-rule-signal-arbitration-engine) · [Stress Testing](#-black-swan--adversarial-red-team) · [Terminal UI](#-control-tower-terminal) · [API Reference](#-rest--websocket-api) · [Quick Start](#-quick-start)
+[Overview](#-why-nemesis-the-illusion-of-safety) · [Architecture](#-system-architecture) · [8-Rule Arbitration](#-8-rule-signal-arbitration-engine) · [Stress Testing](#-black-swan--adversarial-red-team) · [Terminal UI](#-control-tower-terminal) · [API Reference](#-rest--websocket-api) · [Quick Start](#-quick-start)
 
 </div>
 
@@ -21,15 +21,15 @@
 
 > [!NOTE]
 > **Simulation Notice (`SIMULATED ENGINE — NOT LIVE EXCHANGE DATA`)**
-> All market random-walk ticks, funding schedules, funding rates, orderbook slippage estimates, fills, and adversarial stress scenarios are produced by a central deterministic simulation engine. **CONDUCTOR** never connects to live exchange accounts and never routes real orders.
+> All market random-walk ticks, funding schedules, funding rates, orderbook slippage estimates, fills, and adversarial stress scenarios are produced by a central deterministic simulation engine. **NEMESIS** never connects to live exchange accounts and never routes real orders.
 
 ---
 
-## 🎯 Why CONDUCTOR? The "Illusion of Safety"
+## 🎯 Why NEMESIS? The "Illusion of Safety"
 
 In multi-strategy trading desks, individual bots often enforce strict local risk caps yet silently stack directional exposure across correlated assets — while remaining completely blind to discretionary desk trades.
 
-**CONDUCTOR** boots directly into this exact failure mode on a `$250,000` simulated portfolio:
+**NEMESIS** boots directly into this exact failure mode on a `$250,000` simulated portfolio:
 
 | Book Source | Strategy / Desk Role | Asset | Side | Notional | Local Cap | Local Util |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: |
@@ -41,7 +41,7 @@ In multi-strategy trading desks, individual bots often enforce strict local risk
 
 - **What each bot sees:** Every strategy is comfortably under `67%` of its individual risk budget (`max_individual_bot_utilization_pct < 85%`).
 - **What the portfolio actually holds:** Net `BTC-PERP` of `+$160,000` and net `ETH-PERP` of `+$60,000` (`$260,000` gross). At cross-asset correlation $\rho = 0.82$, effective correlated directional exposure hits **`$209,200`** — already **`87.2%`** of the `$240,000` portfolio limit.
-- **CONDUCTOR's response:** Flags `illusion_of_safety_detected = true` immediately and intercepts every incoming signal through a central portfolio-aware arbitration gate before capital is committed.
+- **NEMESIS's response:** Flags `illusion_of_safety_detected = true` immediately and intercepts every incoming signal through a central portfolio-aware arbitration gate before capital is committed.
 
 ---
 
@@ -55,7 +55,7 @@ flowchart LR
         DESK["Discretionary Desk\n(Unattributed Positions)"]
     end
 
-    subgraph Core["CONDUCTOR Core Engine (backend/app)"]
+    subgraph Core["NEMESIS Core Engine (backend/app)"]
         COLL["Collision Engine\n(collision.py)"]
         ARB["8-Rule Signal Arbitrator\n(arbitration.py)"]
         QUEUE["Delayed Signal Queue\n(Re-evaluated per Tick)"]
@@ -63,7 +63,7 @@ flowchart LR
         BS["Twin-Fleet Black Swan\n(black_swan.py)"]
         RT["Red Team GA Search\n(red_team.py)"]
         GR["Guardrail Governance\n(PENDING -> HUMAN_OPERATOR)"]
-        DB[("SQLite WAL Store\nconductor.db")]
+        DB[("SQLite WAL Store\nnemesis.db")]
     end
 
     subgraph Delivery["Real-Time Control Tower"]
@@ -132,7 +132,7 @@ $$
 
 Clones the exact current portfolio state, market trajectory, and scheduled bot signals across two parallel tracks:
 - **Fleet A — Unprotected:** Executes raw bot signals against local bot limits only, continuing to buy dips during cascading drawdowns until margin collapse or forced liquidation (`5%` maintenance margin).
-- **Fleet B — CONDUCTOR-Protected:** Routes every signal through the 8-Rule Arbitrator, automatically engaging the **Crash Brake** when drawdown or volatility tripwires fire, blocking risk-increasing adds while permitting hedging flows, and reporting **Capital Saved (USD)** and **Drawdown Reduction (%)** step-by-step over WebSocket.
+- **Fleet B — NEMESIS-Protected:** Routes every signal through the 8-Rule Arbitrator, automatically engaging the **Crash Brake** when drawdown or volatility tripwires fire, blocking risk-increasing adds while permitting hedging flows, and reporting **Capital Saved (USD)** and **Drawdown Reduction (%)** step-by-step over WebSocket.
 
 </details>
 
@@ -142,7 +142,7 @@ Clones the exact current portfolio state, market trajectory, and scheduled bot s
 Evolves populations (`8–32` candidates across `3–25` generations) over bounded stress parameters:
 - `crash_depth_pct`, `crash_speed_steps`, `volatility_pct`, `funding_rate_bps`, `slippage_bps`, `btc_eth_correlation`
 
-From the worst-case evolved scenario, CONDUCTOR synthesizes a targeted guardrail proposal (`CRASH_BRAKE_DRAWDOWN`, `CORRELATED_VOL_CAP`, `MAX_SLIPPAGE_BPS`, or `MAX_MARGIN_UTIL_PCT`).
+From the worst-case evolved scenario, NEMESIS synthesizes a targeted guardrail proposal (`CRASH_BRAKE_DRAWDOWN`, `CORRELATED_VOL_CAP`, `MAX_SLIPPAGE_BPS`, or `MAX_MARGIN_UTIL_PCT`).
 > **Human Governance Guarantee:** Every GA-proposed guardrail initializes in `PENDING_APPROVAL` and **never activates automatically** — it requires explicit `HUMAN_OPERATOR` approval via `/api/guardrails/{guardrail_id}/review`.
 
 </details>
@@ -208,7 +208,7 @@ nemesis/
 │   │   ├── collision.py         # Asset/correlation exposure aggregation & Illusion of Safety alerts
 │   │   ├── funding.py           # Simulated 8h funding clock & volatility/size slippage estimator
 │   │   ├── portfolio_math.py    # Mark-to-market repricing, fills, account margin & funding settlement
-│   │   ├── black_swan.py        # Twin-fleet (Unprotected vs. CONDUCTOR) crash simulator
+│   │   ├── black_swan.py        # Twin-fleet (Unprotected vs. NEMESIS) crash simulator
 │   │   ├── red_team.py          # Genetic Algorithm stress search & guardrail synthesis
 │   │   ├── database.py          # SQLite WAL persistence (engine_state, audit_logs, guardrails, runs)
 │   │   └── models.py            # Pydantic v2 schemas for telemetry, policy, probes & simulations
@@ -270,7 +270,7 @@ npm install
 npm run dev
 ```
 
-Open **[http://127.0.0.1:5173](http://127.0.0.1:5173)** in your browser. Vite proxies `/api/*` and `/ws/*` to `http://127.0.0.1:8000`, and SQLite state automatically initializes in `backend/data/conductor.db`.
+Open **[http://127.0.0.1:5173](http://127.0.0.1:5173)** in your browser. Vite proxies `/api/*` and `/ws/*` to `http://127.0.0.1:8000`, and SQLite state automatically initializes in `backend/data/nemesis.db`.
 
 ---
 

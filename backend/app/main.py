@@ -4,12 +4,15 @@ import asyncio
 import contextlib
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .delta_feed import fetch_delta_quotes
 from .engine import SimulationEngine
 from .models import (
     ArbitrationDecision,
@@ -77,13 +80,21 @@ class GuardrailReviewRequest(BaseModel):
     approve: bool
 
 
+class DemoStepRequest(BaseModel):
+    execute: bool = True
+    stream: bool = True
+
+
+class MarketDataModeRequest(BaseModel):
+    mode: Literal["SIMULATED", "LIVE_DELTA"]
+
+
 def create_app(db_path: str | Path | None = None) -> FastAPI:
     resolved_db = Path(
         db_path
-        or os.environ.get(
-            "CONDUCTOR_DB_PATH",
-            str(Path(__file__).resolve().parent.parent / "data" / "conductor.db"),
-        )
+        or os.environ.get("NEMESIS_DB_PATH")
+        or os.environ.get("CONDUCTOR_DB_PATH")
+        or str(Path(__file__).resolve().parent.parent / "data" / "nemesis.db")
     )
     engine = SimulationEngine(resolved_db)
     ws_manager = ConnectionManager()
@@ -99,13 +110,29 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         return snap
 
     async def ticker_loop() -> None:
+        last_delta_poll = 0.0
         while True:
             try:
-                interval = max(0.2, 1.0 / max(engine.sim_speed, 0.5))
+                interval = max(0.125, 1.0 / max(engine.sim_speed, 0.25))
                 await asyncio.sleep(interval)
+
+                delta_updated = False
+                if engine.market_data_mode == "LIVE_DELTA":
+                    now_mono = asyncio.get_running_loop().time()
+                    if (now_mono - last_delta_poll) >= 1.5:
+                        last_delta_poll = now_mono
+                        try:
+                            quotes = await fetch_delta_quotes(timeout_sec=4.0)
+                            engine.apply_live_delta_quotes(quotes, reanchor_positions=False)
+                            delta_updated = True
+                        except Exception as exc:
+                            engine.set_feed_error(str(exc))
+
                 if engine.sim_running:
                     snap = engine.step_tick(force=False)
                     await ws_manager.broadcast_snapshot(snap)
+                elif delta_updated:
+                    await broadcast_now()
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -125,7 +152,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             engine.db.close()
 
     app = FastAPI(
-        title="CONDUCTOR Control Tower API",
+        title="NEMESIS Control Tower API",
         description="Portfolio-level algorithmic trading risk coordination engine (Simulated).",
         version="1.0.0",
         lifespan=lifespan,
@@ -145,7 +172,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
     async def health() -> dict[str, Any]:
         return {
             "status": "ok",
-            "product": "CONDUCTOR",
+            "product": "NEMESIS",
             "data_mode": "SIMULATED ENGINE — NOT LIVE EXCHANGE DATA",
             "tick_count": engine.tick_count,
         }
@@ -172,6 +199,21 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             if task is not None and not task.done():
                 task.cancel()
         engine.reset_simulation()
+        return await broadcast_now()
+
+    @app.post("/api/market-data/mode", response_model=ConductorSnapshot)
+    async def switch_market_data_mode(req: MarketDataModeRequest) -> ConductorSnapshot:
+        if req.mode == "LIVE_DELTA":
+            try:
+                quotes = await fetch_delta_quotes(timeout_sec=5.0)
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Unable to fetch live Delta Exchange public market data: {exc}",
+                ) from exc
+            engine.set_market_data_mode("LIVE_DELTA", quotes)
+        else:
+            engine.set_market_data_mode("SIMULATED")
         return await broadcast_now()
 
     @app.patch("/api/bots/{bot_id}", response_model=ConductorSnapshot)
@@ -238,14 +280,12 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         engine.settle_funding_now()
         return await broadcast_now()
 
-    @app.post("/api/black-swan/run")
-    async def run_black_swan(req: BlackSwanRunRequest) -> dict[str, Any]:
-        cfg = BlackSwanConfig(**req.model_dump(exclude={"stream"}))
+    async def _launch_black_swan(cfg: BlackSwanConfig, stream: bool) -> dict[str, Any]:
         prior = bg_tasks.get("black_swan")
         if prior is not None and not prior.done():
             prior.cancel()
 
-        if not req.stream:
+        if not stream:
             res = engine.run_black_swan(cfg)
             snap = await broadcast_now()
             return {"result": res.model_dump(), "snapshot": snap.model_dump()}
@@ -279,14 +319,12 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         bg_tasks["black_swan"] = asyncio.create_task(_stream_bs())
         return {"started": True, "snapshot": running_snap.model_dump()}
 
-    @app.post("/api/red-team/run")
-    async def run_red_team(req: RedTeamRunRequest) -> dict[str, Any]:
-        cfg = RedTeamConfig(**req.model_dump(exclude={"stream"}))
+    async def _launch_red_team(cfg: RedTeamConfig, stream: bool) -> dict[str, Any]:
         prior = bg_tasks.get("red_team")
         if prior is not None and not prior.done():
             prior.cancel()
 
-        if not req.stream:
+        if not stream:
             res = engine.run_red_team(cfg)
             snap = await broadcast_now()
             return {"result": res.model_dump(), "snapshot": snap.model_dump()}
@@ -319,6 +357,56 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
 
         bg_tasks["red_team"] = asyncio.create_task(_stream_rt())
         return {"started": True, "snapshot": running_snap.model_dump()}
+
+    @app.post("/api/black-swan/run")
+    async def run_black_swan(req: BlackSwanRunRequest) -> dict[str, Any]:
+        cfg = BlackSwanConfig(**req.model_dump(exclude={"stream"}))
+        return await _launch_black_swan(cfg, req.stream)
+
+    @app.post("/api/red-team/run")
+    async def run_red_team(req: RedTeamRunRequest) -> dict[str, Any]:
+        cfg = RedTeamConfig(**req.model_dump(exclude={"stream"}))
+        return await _launch_red_team(cfg, req.stream)
+
+    @app.post("/api/demo/reset", response_model=ConductorSnapshot)
+    async def reset_guided_demo() -> ConductorSnapshot:
+        for key in ("black_swan", "red_team"):
+            task = bg_tasks.get(key)
+            if task is not None and not task.done():
+                task.cancel()
+        engine.start_or_reset_demo()
+        return await broadcast_now()
+
+    @app.post("/api/demo/exit", response_model=ConductorSnapshot)
+    async def exit_guided_demo() -> ConductorSnapshot:
+        engine.exit_demo()
+        return await broadcast_now()
+
+    @app.post("/api/demo/step/{step_num}")
+    async def run_demo_step(step_num: int, req: DemoStepRequest | None = None) -> dict[str, Any]:
+        body = req or DemoStepRequest()
+        try:
+            res = engine.prepare_demo_step(step_num, execute=body.execute)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        async_action = res.get("async_action")
+        async_cfg = res.get("config")
+        if async_action == "BLACK_SWAN" and async_cfg is not None:
+            launched = await _launch_black_swan(async_cfg, body.stream)
+            return {
+                "async_started": "BLACK_SWAN" if body.stream else None,
+                "snapshot": launched["snapshot"],
+            }
+        if async_action == "RED_TEAM" and async_cfg is not None:
+            launched = await _launch_red_team(async_cfg, body.stream)
+            return {
+                "async_started": "RED_TEAM" if body.stream else None,
+                "snapshot": launched["snapshot"],
+            }
+
+        snap = await broadcast_now()
+        return {"async_started": None, "snapshot": snap.model_dump()}
 
     @app.post("/api/guardrails/{guardrail_id}/review", response_model=ConductorSnapshot)
     async def review_guardrail(
@@ -364,6 +452,21 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             await ws_manager.disconnect(ws)
         except Exception:
             await ws_manager.disconnect(ws)
+
+    frontend_dist = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
+    if frontend_dist.is_dir():
+        assets_dir = frontend_dist / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+        @app.get("/{full_path:path}")
+        async def serve_spa(full_path: str) -> FileResponse:
+            if full_path.startswith("api/") or full_path.startswith("ws/"):
+                raise HTTPException(status_code=404, detail="Not found")
+            candidate = frontend_dist / full_path
+            if full_path and candidate.is_file():
+                return FileResponse(candidate)
+            return FileResponse(frontend_dist / "index.html")
 
     return app
 
