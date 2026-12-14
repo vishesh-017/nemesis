@@ -1,108 +1,53 @@
-import { useEffect, useRef, useState } from 'react';
-import { RefreshCw, ShieldAlert } from 'lucide-react';
-import { AuditLog } from './components/AuditLog';
-import { BlackSwanSimulator } from './components/BlackSwanSimulator';
-import { CollisionEngine } from './components/CollisionEngine';
-import { FinalComparisonPanel } from './components/FinalComparisonPanel';
-import { FleetMonitor } from './components/FleetMonitor';
-import { FundingClock } from './components/FundingClock';
-import { GuidedDemoBar } from './components/GuidedDemoBar';
-import { HeaderBar } from './components/HeaderBar';
-import { LiveEventFeed } from './components/LiveEventFeed';
-import { LiveTelemetryChart } from './components/LiveTelemetryChart';
-import { RedTeamModule } from './components/RedTeamModule';
-import { SidebarNav, type TerminalTab } from './components/SidebarNav';
-import { SignalArbitration } from './components/SignalArbitration';
-import { TelemetryStrip } from './components/TelemetryStrip';
-import { apiRequest, useConductorSocket } from './hooks/useConductorSocket';
+import { useState } from 'react';
+import { RefreshCw } from 'lucide-react';
+import { GatewayWorkspace } from './components/GatewayWorkspace';
+import { LiveTopBar } from './components/LiveTopBar';
+import { StressLabView } from './components/StressLabView';
+import { WebhookAndValueView } from './components/WebhookAndValueView';
+import { apiRequest, useNemesisSocket } from './hooks/useNemesisSocket';
 import type {
-  ArbitrationDecision,
-  BlackSwanConfig,
-  ConductorSnapshot,
-  RedTeamConfig,
-} from './types/conductor';
-
-function tabForDemoStep(step: number): TerminalTab {
-  switch (step) {
-    case 1:
-    case 2:
-      return 'FLEET';
-    case 3:
-      return 'COLLISION';
-    case 4:
-      return 'ARBITRATION';
-    case 5:
-    case 6:
-    case 9:
-      return 'BLACK_SWAN';
-    case 7:
-    case 8:
-      return 'RED_TEAM';
-    case 10:
-      return 'AUDIT_LOG';
-    default:
-      return 'FLEET';
-  }
-}
+  CapitalMode,
+  MainTab,
+  StressTestResult,
+  TerminalStateSnapshot,
+  TradeEvaluationResult,
+} from './types/nemesis';
 
 export default function App() {
   const { snapshot, wsState, error, setError, refreshState, applySnapshot } =
-    useConductorSocket();
-  const [activeTab, setActiveTab] = useState<TerminalTab>('FLEET');
-  const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [sidebarOpen, setSidebarOpen] = useState(false);
-  const lastDemoSyncRef = useRef<{ active: boolean; step: number }>({
-    active: false,
-    step: 1,
-  });
+    useNemesisSocket();
+  const [activeTab, setActiveTab] = useState<MainTab>('GATEWAY');
+  const [busy, setBusy] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!snapshot?.demo) return;
-    const { active, current_step } = snapshot.demo;
-    const prev = lastDemoSyncRef.current;
-    if (active && (!prev.active || prev.step !== current_step)) {
-      setActiveTab(tabForDemoStep(current_step));
-    }
-    lastDemoSyncRef.current = { active, step: current_step };
-  }, [snapshot?.demo?.active, snapshot?.demo?.current_step]);
-
-  const runMutation = async (
-    label: string,
-    fn: () => Promise<ConductorSnapshot | void>
-  ) => {
-    setBusyAction(label);
+  const runAction = async <T,>(label: string, fn: () => Promise<T>): Promise<T | undefined> => {
+    setBusy(label);
     setError(null);
     try {
-      const next = await fn();
-      if (next) applySnapshot(next);
+      return await fn();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Operation failed');
+      setError(err instanceof Error ? err.message : 'Request failed');
+      return undefined;
     } finally {
-      setBusyAction(null);
+      setBusy(null);
     }
   };
 
   if (!snapshot) {
     return (
-      <div
-        className="main-pane"
-        style={{ justifyContent: 'center', alignItems: 'center', padding: '40px' }}
-      >
+      <div style={{ minHeight: '100vh', display: 'flex', justifyContent: 'center', alignItems: 'center', padding: '32px' }}>
         <div className="panel" style={{ maxWidth: '460px', width: '100%' }}>
           <div className="panel-header">
-            <span className="panel-title">NEMESIS TERMINAL</span>
+            <span className="panel-title">NEMESIS // DELTA RISK GATEWAY</span>
             <span className="pill pill-warn">{wsState}</span>
           </div>
           <div className="panel-body">
-            <div className="mono" style={{ fontSize: '12px' }}>
-              {error
-                ? `Connection Error: ${error}`
-                : 'Connecting to NEMESIS risk control engine...'}
+            <div className="mono" style={{ fontSize: '12px', marginBottom: '10px' }}>
+              {error ? `Connection error: ${error}` : 'Syncing live Delta Exchange tickers, candles, and account state...'}
             </div>
             {error && (
               <button type="button" className="btn btn-xs btn-primary" onClick={refreshState}>
                 <RefreshCw size={12} />
-                RETRY ENGINE CONNECTION
+                RETRY CONNECTION
               </button>
             )}
           </div>
@@ -111,415 +56,156 @@ export default function App() {
     );
   }
 
-  const demoActive = snapshot.demo?.active ?? false;
-  const demoStep = snapshot.demo?.current_step ?? 1;
-
-  const handleStartOrResetDemo = () =>
-    runMutation('demo_reset', async () => {
-      const next = await apiRequest<ConductorSnapshot>('/api/demo/reset', {
-        method: 'POST',
-      });
-      setActiveTab('FLEET');
-      return next;
-    });
-
-  const handleSelectDemoStep = (step: number, execute: boolean) =>
-    runMutation(`demo_step_${step}`, async () => {
-      const res = await apiRequest<{
-        async_started: string | null;
-        snapshot: ConductorSnapshot;
-      }>(`/api/demo/step/${step}`, {
-        method: 'POST',
-        body: JSON.stringify({ execute, stream: true }),
-      });
-      setActiveTab(tabForDemoStep(step));
-      return res.snapshot;
-    });
-
-  const handleExitDemo = () =>
-    runMutation('demo_exit', () =>
-      apiRequest<ConductorSnapshot>('/api/demo/exit', { method: 'POST' })
-    );
-
-  const handleSwitchMarketFeed = (mode: 'SIMULATED' | 'LIVE_DELTA') =>
-    runMutation('market_feed', () =>
-      apiRequest<ConductorSnapshot>('/api/market-data/mode', {
-        method: 'POST',
-        body: JSON.stringify({ mode }),
-      })
-    );
-
-  const handleSubmitProbe = async (probe: {
-    bot_id: string;
-    action?: 'BUY' | 'SELL' | 'EXIT' | 'HOLD';
-    direction: 'LONG' | 'SHORT';
-    requested_notional_usd: number;
-    price_offset_pct: number;
-    signal_age_sec: number;
-    ttl_sec: number;
-    expected_edge_bps?: number;
-  }): Promise<ArbitrationDecision | null> => {
-    setError(null);
-    try {
-      const res = await apiRequest<{
-        decision: ArbitrationDecision;
-        snapshot: ConductorSnapshot;
-      }>('/api/signals/probe', {
-        method: 'POST',
-        body: JSON.stringify(probe),
-      });
-      applySnapshot(res.snapshot);
-      return res.decision;
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Signal probe failed');
-      return null;
-    }
-  };
-
-  const renderFundingClock = (highlighted = false, compact = false) => (
-    <FundingClock
-      funding={snapshot.funding}
-      assets={snapshot.assets}
-      compact={compact}
-      highlighted={highlighted}
-      onUpdateFunding={(patch) =>
-        runMutation('funding', () =>
-          apiRequest<ConductorSnapshot>('/api/funding', {
-            method: 'PATCH',
-            body: JSON.stringify(patch),
-          })
-        )
-      }
-      onSettleNow={() =>
-        runMutation('settle', () =>
-          apiRequest<ConductorSnapshot>('/api/funding/settle', {
-            method: 'POST',
-          })
-        )
-      }
-    />
-  );
-
-  const renderSignalArbitration = (highlighted = false) => (
-    <SignalArbitration
-      bots={snapshot.bots}
-      decisions={snapshot.recent_decisions}
-      delayedQueue={snapshot.delayed_queue}
-      highlighted={highlighted}
-      pinnedDecisionId={
-        demoActive && demoStep === 4
-          ? snapshot.demo?.funding_probe_decision_id ?? null
-          : null
-      }
-      onSubmitProbe={handleSubmitProbe}
-    />
-  );
-
   return (
-    <div className="terminal-shell">
-      <SidebarNav
+    <div style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column', background: 'var(--bg-void)' }}>
+      <LiveTopBar
         snapshot={snapshot}
         wsState={wsState}
         activeTab={activeTab}
-        busyAction={busyAction}
-        demoActive={demoActive}
-        demoStep={demoStep}
-        mobileOpen={sidebarOpen}
-        onCloseMobile={() => setSidebarOpen(false)}
+        busy={busy}
         onSelectTab={setActiveTab}
-        onStartOrResetDemo={handleStartOrResetDemo}
-        onSelectDemoStep={handleSelectDemoStep}
-        onExitDemo={handleExitDemo}
-        onTogglePlayback={() =>
-          runMutation('playback', () =>
-            apiRequest<ConductorSnapshot>('/api/sim/playback', {
-              method: 'POST',
-              body: JSON.stringify({ running: !snapshot.sim_running }),
-            })
-          )
-        }
-        onStepTick={() =>
-          runMutation('step', () =>
-            apiRequest<ConductorSnapshot>('/api/sim/step', { method: 'POST' })
-          )
-        }
-        onChangeSpeed={(speed) =>
-          runMutation('speed', () =>
-            apiRequest<ConductorSnapshot>('/api/sim/playback', {
-              method: 'POST',
-              body: JSON.stringify({ speed }),
-            })
-          )
-        }
-        onToggleCrashBrake={() =>
-          runMutation('crash_brake', () =>
-            apiRequest<ConductorSnapshot>('/api/policy', {
-              method: 'PATCH',
-              body: JSON.stringify({
-                crash_brake_active: !snapshot.policy.crash_brake_active,
-              }),
-            })
-          )
+        onSyncNow={() =>
+          runAction('sync', async () => {
+            const next = await apiRequest<TerminalStateSnapshot>('/api/sync', { method: 'POST' });
+            applySnapshot(next);
+          })
         }
         onReset={() =>
-          runMutation('reset', () =>
-            apiRequest<ConductorSnapshot>('/api/sim/reset', { method: 'POST' })
-          )
+          runAction('reset', async () => {
+            const next = await apiRequest<TerminalStateSnapshot>('/api/reset', { method: 'POST' });
+            applySnapshot(next);
+          })
         }
-        onSwitchMarketFeed={handleSwitchMarketFeed}
       />
 
-      <div className="main-pane">
-        <HeaderBar
-          snapshot={snapshot}
-          wsState={wsState}
-          activeTab={activeTab}
-          busyAction={busyAction}
-          demoActive={demoActive}
-          demoStep={demoStep}
-          onOpenSidebar={() => setSidebarOpen(true)}
-          onStartOrResetDemo={handleStartOrResetDemo}
-          onSwitchMarketFeed={handleSwitchMarketFeed}
-        />
+      {error && (
+        <div className="alert-box critical" style={{ margin: '12px 20px 0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <span>{error}</span>
+          <button type="button" className="btn btn-xs" onClick={() => setError(null)}>DISMISS</button>
+        </div>
+      )}
 
-        <TelemetryStrip snapshot={snapshot} />
-
-        {demoActive && (
-          <GuidedDemoBar
+      <main style={{ flex: 1, padding: '16px 20px', maxWidth: '1600px', width: '100%', margin: '0 auto' }}>
+        {activeTab === 'GATEWAY' && (
+          <GatewayWorkspace
             snapshot={snapshot}
-            currentStep={demoStep}
-            busyAction={busyAction}
-            onSelectStep={handleSelectDemoStep}
-            onResetDemo={handleStartOrResetDemo}
-            onExitDemo={handleExitDemo}
+            busy={busy}
+            onUpdateCapital={async (mode: CapitalMode, budget?: number) => {
+              await runAction('capital', async () => {
+                const next = await apiRequest<TerminalStateSnapshot>('/api/capital', {
+                  method: 'PATCH',
+                  body: JSON.stringify({ capital_mode: mode, allocated_budget_usd: budget }),
+                });
+                applySnapshot(next);
+              });
+            }}
+            onUpdateLimits={async (patch) => {
+              await runAction('limits', async () => {
+                const next = await apiRequest<TerminalStateSnapshot>('/api/limits', {
+                  method: 'PATCH',
+                  body: JSON.stringify(patch),
+                });
+                applySnapshot(next);
+              });
+            }}
+            onUpdateSlot={async (slotId, patch) => {
+              await runAction(`slot_${slotId}`, async () => {
+                const next = await apiRequest<TerminalStateSnapshot>(`/api/positions/${slotId}`, {
+                  method: 'PATCH',
+                  body: JSON.stringify(patch),
+                });
+                applySnapshot(next);
+              });
+            }}
+            onAddSlot={async (req) => {
+              await runAction('add_slot', async () => {
+                const next = await apiRequest<TerminalStateSnapshot>('/api/positions', {
+                  method: 'POST',
+                  body: JSON.stringify(req),
+                });
+                applySnapshot(next);
+              });
+            }}
+            onDeleteSlot={async (slotId) => {
+              await runAction(`del_${slotId}`, async () => {
+                const next = await apiRequest<TerminalStateSnapshot>(`/api/positions/${slotId}`, {
+                  method: 'DELETE',
+                });
+                applySnapshot(next);
+              });
+            }}
+            onEvaluate={(req) =>
+              runAction('evaluate', async () => {
+                const res = await apiRequest<{ evaluation: TradeEvaluationResult; snapshot: TerminalStateSnapshot }>(
+                  '/api/evaluate',
+                  { method: 'POST', body: JSON.stringify(req) }
+                );
+                applySnapshot(res.snapshot);
+                return res.evaluation;
+              })
+            }
+            onScanBots={async () => {
+              await runAction('scan', async () => {
+                const res = await apiRequest<{ evaluation: TradeEvaluationResult; snapshot: TerminalStateSnapshot }>(
+                  '/api/bots/scan',
+                  { method: 'POST' }
+                );
+                applySnapshot(res.snapshot);
+              });
+            }}
+            onExecute={async (evaluationId, mode, includeHedge) => {
+              await runAction('execute', async () => {
+                const res = await apiRequest<{ evaluation: TradeEvaluationResult; snapshot: TerminalStateSnapshot }>(
+                  `/api/execute/${evaluationId}`,
+                  { method: 'POST', body: JSON.stringify({ mode, include_hedge: includeHedge }) }
+                );
+                applySnapshot(res.snapshot);
+              });
+            }}
           />
         )}
 
-        {wsState !== 'CONNECTED' && (
-          <div
-            style={{
-              margin: '12px 24px 0',
-              padding: '8px 14px',
-              borderRadius: '4px',
-              background: 'var(--accent-warn-bg)',
-              border: '1px solid var(--accent-warn-border)',
-              color: '#fcd34d',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              gap: '8px',
-              fontSize: '12px',
+        {activeTab === 'STRESS' && (
+          <StressLabView
+            snapshot={snapshot}
+            busy={busy}
+            onRunStress={(cfg) =>
+              runAction('stress', async () => {
+                const res = await apiRequest<{ stress_test: StressTestResult; snapshot: TerminalStateSnapshot }>(
+                  '/api/stress-test',
+                  { method: 'POST', body: JSON.stringify(cfg) }
+                );
+                applySnapshot(res.snapshot);
+                return res.stress_test;
+              })
+            }
+          />
+        )}
+
+        {activeTab === 'WEBHOOK_VALUE' && (
+          <WebhookAndValueView
+            snapshot={snapshot}
+            busy={busy}
+            onSendWebhook={async (payload) => {
+              await runAction('webhook', async () => {
+                const res = await apiRequest<{ evaluation: TradeEvaluationResult; snapshot: TerminalStateSnapshot }>(
+                  '/api/webhook/signal',
+                  { method: 'POST', body: JSON.stringify(payload) }
+                );
+                applySnapshot(res.snapshot);
+                setActiveTab('GATEWAY');
+              });
             }}
-          >
-            <span className="mono">
-              Engine WebSocket stream is {wsState}. Attempting automatic reconnect...
-            </span>
-            <button type="button" className="btn btn-xs btn-primary" onClick={refreshState}>
-              <RefreshCw size={11} />
-              SYNC NOW
-            </button>
-          </div>
+          />
         )}
+      </main>
 
-        {error && (
-          <div className="error-toast" role="alert">
-            <span className="mono">{error}</span>
-            <button
-              type="button"
-              className="btn btn-xs"
-              onClick={() => setError(null)}
-            >
-              DISMISS
-            </button>
-          </div>
-        )}
-
-        {snapshot.policy.crash_brake_active && (
-          <div
-            style={{
-              margin: '12px 24px 0',
-              padding: '8px 14px',
-              borderRadius: '4px',
-              background: 'var(--accent-risk-bg)',
-              border: '1px solid var(--accent-risk-border)',
-              color: '#fca5a5',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px',
-              fontSize: '12px',
-            }}
-          >
-            <ShieldAlert size={14} />
-            <strong>CRASH BRAKE ENGAGED:</strong> {snapshot.policy.crash_brake_reason}
-          </div>
-        )}
-
-        <main className="workspace-content">
-          {activeTab === 'FLEET' && (
-            <>
-              <FleetMonitor
-                bots={snapshot.bots}
-                highlighted={demoActive && (demoStep === 1 || demoStep === 2)}
-                onUpdateBot={(botId, patch) =>
-                  runMutation(`bot_${botId}`, () =>
-                    apiRequest<ConductorSnapshot>(`/api/bots/${botId}`, {
-                      method: 'PATCH',
-                      body: JSON.stringify(patch),
-                    })
-                  )
-                }
-                onTriggerSignal={(botId) =>
-                  runMutation(`sig_${botId}`, async () => {
-                    const res = await apiRequest<{ snapshot: ConductorSnapshot }>(
-                      `/api/bots/${botId}/signal`,
-                      { method: 'POST' }
-                    );
-                    return res.snapshot;
-                  })
-                }
-              />
-
-              <LiveTelemetryChart
-                history={snapshot.market_history}
-                correlatedCapUsd={snapshot.collision.correlated_cap_usd}
-              />
-            </>
-          )}
-
-          {activeTab === 'COLLISION' && (
-            <CollisionEngine
-              collision={snapshot.collision}
-              manualPositions={snapshot.manual_positions}
-              policy={snapshot.policy}
-              showExtendedControls
-              onAddManual={(req) =>
-                runMutation('add_manual', () =>
-                  apiRequest<ConductorSnapshot>('/api/manual-positions', {
-                    method: 'POST',
-                    body: JSON.stringify(req),
-                  })
-                )
-              }
-              onUpdateManual={(id, patch) =>
-                runMutation('upd_manual', () =>
-                  apiRequest<ConductorSnapshot>(`/api/manual-positions/${id}`, {
-                    method: 'PATCH',
-                    body: JSON.stringify(patch),
-                  })
-                )
-              }
-              onDeleteManual={(id) =>
-                runMutation('del_manual', () =>
-                  apiRequest<ConductorSnapshot>(`/api/manual-positions/${id}`, {
-                    method: 'DELETE',
-                  })
-                )
-              }
-              onUpdatePolicy={(patch) =>
-                runMutation('policy', () =>
-                  apiRequest<ConductorSnapshot>('/api/policy', {
-                    method: 'PATCH',
-                    body: JSON.stringify(patch),
-                  })
-                )
-              }
-            />
-          )}
-
-          {activeTab === 'ARBITRATION' && (
-            <>
-              {demoActive && demoStep === 4 && renderFundingClock(true, true)}
-              {renderSignalArbitration(demoActive && demoStep === 4)}
-              <LiveEventFeed logs={snapshot.audit_logs} />
-            </>
-          )}
-
-          {activeTab === 'FUNDING' && renderFundingClock(demoActive && demoStep === 4, false)}
-
-          {activeTab === 'BLACK_SWAN' && (
-            <BlackSwanSimulator
-              blackSwan={snapshot.black_swan}
-              highlighted={demoActive && (demoStep === 5 || demoStep === 6 || demoStep === 9)}
-              onRunBlackSwan={async (config: BlackSwanConfig) => {
-                await runMutation('black_swan', async () => {
-                  const res = await apiRequest<{ snapshot: ConductorSnapshot }>(
-                    '/api/black-swan/run',
-                    {
-                      method: 'POST',
-                      body: JSON.stringify({ ...config, stream: true }),
-                    }
-                  );
-                  return res.snapshot;
-                });
-              }}
-            />
-          )}
-
-          {activeTab === 'RED_TEAM' && (
-            <RedTeamModule
-              redTeam={snapshot.red_team}
-              guardrails={snapshot.guardrails}
-              highlighted={demoActive && demoStep === 7}
-              focusGovernance={demoActive && demoStep === 8}
-              onRunRedTeam={async (config: RedTeamConfig) => {
-                await runMutation('red_team', async () => {
-                  const res = await apiRequest<{ snapshot: ConductorSnapshot }>(
-                    '/api/red-team/run',
-                    {
-                      method: 'POST',
-                      body: JSON.stringify({ ...config, stream: true }),
-                    }
-                  );
-                  return res.snapshot;
-                });
-              }}
-              onReviewGuardrail={(guardrailId, approve) =>
-                runMutation(`review_${guardrailId}`, () =>
-                  apiRequest<ConductorSnapshot>(
-                    `/api/guardrails/${guardrailId}/review`,
-                    {
-                      method: 'POST',
-                      body: JSON.stringify({ approve }),
-                    }
-                  )
-                )
-              }
-            />
-          )}
-
-          {activeTab === 'AUDIT_LOG' && (
-            <>
-              {(demoStep === 10 ||
-                snapshot.black_swan.status === 'COMPLETED' ||
-                snapshot.red_team.status === 'COMPLETED') && (
-                <FinalComparisonPanel
-                  snapshot={snapshot}
-                  onJumpToTab={(tab) => setActiveTab(tab)}
-                />
-              )}
-              <AuditLog liveLogs={snapshot.audit_logs} />
-            </>
-          )}
-        </main>
-
-        <footer className="sim-footer-bar" role="status" aria-label="System telemetry status">
-          <span>
-            <strong className={snapshot.market_data_mode === 'LIVE_DELTA' ? 'text-pos' : 'text-warn'}>
-              {snapshot.market_data_mode === 'LIVE_DELTA'
-                ? 'DELTA EXCHANGE LIVE FEED'
-                : 'SYNTHETIC MARKET FEED'}
-            </strong>{' '}
-            — Source:{' '}
-            {snapshot.market_data_mode === 'LIVE_DELTA'
-              ? snapshot.feed_exchange_source ?? 'api.india.delta.exchange'
-              : 'Local Synthetic Feed'}{' '}
-            · Execution: NEMESIS Risk &amp; Order Engine
-          </span>
-          <span>
-            Clock {snapshot.sim_clock_iso} · Tick #{snapshot.tick_count} · {snapshot.guardrails.filter((g) => g.status === 'ACTIVE').length} Active Guardrail(s)
-          </span>
-        </footer>
-      </div>
+      <footer className="sim-footer-bar">
+        <span>
+          <strong className="text-pos">LIVE DELTA EXCHANGE ENGINE</strong> &mdash; {snapshot.delta_base_url} &middot; Live 15m Candles &amp; L2 Orderbook &middot; SQLite Audit
+        </span>
+        <span className="mono">Last Delta Sync: {snapshot.last_market_sync_iso}</span>
+      </footer>
     </div>
   );
 }
